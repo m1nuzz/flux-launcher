@@ -1665,6 +1665,18 @@ impl Widget for TextInput {
         // 水平滚动：仅非软换行（单行 / 多行不换行）时按光标更新。
         let mut sx = self.scroll_x.get();
         if !wrap {
+            // The stored offset was computed for an older, possibly longer text.
+            // An external rewrite (history recall) must not inherit it: clamping
+            // to the current content keeps a query that fits starting at x=0 and
+            // one that overflows showing its end instead of a clipped tail.
+            let content_w = lay
+                .lines
+                .iter()
+                .filter_map(|ln| ln.x.last().copied())
+                .max()
+                .unwrap_or(0);
+            let max_scroll = (content_w - inner.w).max(0);
+            sx = sx.clamp(0, max_scroll);
             if cx_in - sx > inner.w {
                 sx = cx_in - inner.w;
             }
@@ -3080,6 +3092,70 @@ mod tests {
             !ti.caret_x.get().is_active(),
             "clamped caret after external clear must snap, not animate"
         );
+    }
+
+    fn visible_text(tree: &mut Tree, id: NodeId) -> String {
+        let input = input_mut(tree, id);
+        let layout = input.layout.borrow();
+        let line = &layout.lines[0];
+        let scroll = input.scroll_x.get();
+        let chars: Vec<char> = input.text.with(|t| t.chars().collect());
+        let mut out = String::new();
+        for (offset, ch) in chars[line.start..line.end].iter().enumerate() {
+            if line.x[offset + 1] > scroll {
+                out.push(*ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn history_recall_shows_short_query_from_start() {
+        // Regression: Alt+Up history recall replaces the text externally while
+        // the field keeps the longer query's horizontal scroll offset, so a
+        // recalled query that fits the field painted clipped from the left
+        // ("after" came out as "ter") or scrolled fully out of view.
+        let long = "C:/Users/user/AppData/Local/Temp/Untitled Project.aep_AME/3440759248479013402_1_sticker.webm";
+        let long_len = long.chars().count();
+        let (mut tree, id, text, caret) = bound_input(long, long_len);
+        assert!(input_mut(&mut tree, id).scroll_x.get() > 0);
+
+        // Walk older history entries: a short query, then a slightly longer one.
+        text.set("ab".to_string());
+        caret.set(2);
+        layout_and_paint_input(&mut tree);
+        assert_eq!(
+            input_mut(&mut tree, id).scroll_x.get(),
+            0,
+            "a recalled query that fits must show from its first character"
+        );
+        assert_eq!(visible_text(&mut tree, id), "ab");
+
+        text.set("after".to_string());
+        caret.set(5);
+        layout_and_paint_input(&mut tree);
+        assert_eq!(input_mut(&mut tree, id).scroll_x.get(), 0);
+        assert_eq!(visible_text(&mut tree, id), "after");
+    }
+
+    #[test]
+    fn history_recall_to_long_query_shows_its_end() {
+        let long = "C:/Users/user/AppData/Local/Temp/Untitled Project.aep_AME/3440759248479013402_1_sticker.webm";
+        let long_len = long.chars().count();
+        let (mut tree, id, text, caret) = bound_input("after", 5);
+        text.set(long.to_string());
+        caret.set(long_len);
+        layout_and_paint_input(&mut tree);
+        let (scroll, expected) = {
+            let input = input_mut(&mut tree, id);
+            let layout = input.layout.borrow();
+            let line = &layout.lines[0];
+            let content_w = *line.x.last().unwrap();
+            let inner_w = 240 - 2 * super::TEXT_PAD;
+            (input.scroll_x.get(), content_w - inner_w)
+        };
+        assert_eq!(scroll, expected);
+        assert!(visible_text(&mut tree, id).ends_with("sticker.webm"));
     }
 
     // 每字符宽 10 的合成前缀，用于纯函数换行测试。
