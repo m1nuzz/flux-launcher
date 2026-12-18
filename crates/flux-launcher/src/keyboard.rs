@@ -274,6 +274,7 @@ pub(crate) fn handle_action_entry(
 pub(crate) struct EnterKeyContext {
     pub(crate) history_mode: Signal<bool>,
     pub(crate) query: Signal<String>,
+    pub(crate) query_caret_position: Signal<usize>,
     pub(crate) query_history: Rc<RefCell<Vec<String>>>,
     pub(crate) settings: Arc<RwLock<Settings>>,
     pub(crate) current_results: Vec<SearchResult>,
@@ -287,15 +288,14 @@ pub(crate) struct EnterKeyContext {
 }
 
 pub(crate) fn handle_enter_key(context: &EnterKeyContext) -> bool {
-    if context.history_mode.get() {
-        if let Some(result) = selected_result(
-            &context.current_results,
-            &context.selected_id.get(),
-            context.selected_index.get(),
-        ) {
-            context.query.set(result.title.clone());
-            context.history_mode.set(false);
-        }
+    if select_history_result(
+        context.history_mode,
+        context.query,
+        context.query_caret_position,
+        &context.current_results,
+        context.selected_id,
+        context.selected_index,
+    ) {
         return true;
     }
 
@@ -326,6 +326,27 @@ pub(crate) fn handle_enter_key(context: &EnterKeyContext) -> bool {
             plugins::execute_async(action);
             context.window_op.hide_window();
         }
+    }
+    true
+}
+
+pub(crate) fn select_history_result(
+    history_mode: Signal<bool>,
+    query: Signal<String>,
+    query_caret_position: Signal<usize>,
+    current_results: &[SearchResult],
+    selected_id: Signal<String>,
+    selected_index: Signal<usize>,
+) -> bool {
+    if !history_mode.get() {
+        return false;
+    }
+    if let Some(result) = selected_result(current_results, &selected_id.get(), selected_index.get())
+    {
+        let title = result.title.clone();
+        query_caret_position.set(title.chars().count());
+        query.set(title);
+        history_mode.set(false);
     }
     true
 }

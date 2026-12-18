@@ -759,6 +759,7 @@ pub struct TextInput {
     cursor: usize,         // 字符索引
     anchor: Option<usize>, // 选区锚点（Some 且 != cursor 时有选区）
     cursor_position: Option<Signal<usize>>,
+    cursor_position_version: Cell<u64>,
     scroll_x: Cell<i32>, // 水平滚动偏移（逻辑 px），paint 时按光标更新
     scroll_y: Cell<i32>, // 垂直滚动偏移（逻辑 px，多行用），paint 时按光标更新
     /// 上下移动时保持的目标列像素（粘性 goal column）；水平移动/编辑后清空。
@@ -794,6 +795,7 @@ impl TextInput {
             cursor,
             anchor: None,
             cursor_position: None,
+            cursor_position_version: Cell::new(0),
             scroll_x: Cell::new(0),
             scroll_y: Cell::new(0),
             goal_x: Cell::new(None),
@@ -810,14 +812,29 @@ impl TextInput {
         }
     }
 
-    /// Connect a signal that mirrors the logical caret position in characters.
+    /// Bind the logical caret position in characters, accepting external updates and mirroring input.
     pub fn set_cursor_position_signal(&mut self, signal: Signal<usize>) {
-        signal.set(self.cursor);
         self.cursor_position = Some(signal);
+        self.cursor_position_version.set(signal.version());
+        self.apply_external_cursor_position();
     }
     fn sync_cursor_position(&self) {
         if let Some(signal) = self.cursor_position {
             signal.set(self.cursor);
+            self.cursor_position_version.set(signal.version());
+        }
+    }
+    fn apply_external_cursor_position(&mut self) {
+        let Some(signal) = self.cursor_position else {
+            return;
+        };
+        let version = signal.version();
+        if version != self.cursor_position_version.get() {
+            self.cursor = signal.get().min(self.char_count());
+            self.anchor = None;
+            self.goal_x.set(None);
+            self.follow_cursor.set(true);
+            self.cursor_position_version.set(version);
         }
     }
     /// 可变访问配置（供 Builder 配置）。
@@ -1426,7 +1443,12 @@ impl Widget for TextInput {
             );
         }
         let wrap = self.config.wrap && multiline;
-        let cursor = self.cursor.min(disp.chars().count());
+        let cursor = self
+            .cursor_position
+            .filter(|signal| signal.version() != self.cursor_position_version.get())
+            .map(|signal| signal.get())
+            .unwrap_or(self.cursor)
+            .min(disp.chars().count());
 
         // 重建视觉行布局缓存。
         self.rebuild_layout(canvas, &disp, &crate::text::TextStyle::of(style), inner.w);
@@ -1625,6 +1647,7 @@ impl Widget for TextInput {
         }
     }
     fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
+        self.apply_external_cursor_position();
         match ev {
             Event::Pointer(p) => match p.kind {
                 PointerKind::Down => {
@@ -1926,6 +1949,7 @@ impl Widget for TextInput {
         // 光标落到（新填充文本的）文末，避免带着旧选区进入下一次编辑。
         self.anchor = None;
         self.cursor = self.char_count();
+        self.sync_cursor_position();
         self.dragging = false;
         self.goal_x.set(None);
         self.follow_cursor.set(true);
@@ -1972,6 +1996,33 @@ mod tests {
         assert!(!config.smooth_caret);
         assert_eq!(config.smooth_caret_duration_ms, 95);
         assert!(!config.transparent_surface);
+    }
+
+    #[test]
+    fn external_cursor_position_updates_internal_caret() {
+        let text = signal(String::from("查询历史"));
+        let cursor_position = signal(0usize);
+        let mut input = TextInput::new(text, String::new());
+        input.set_cursor_position_signal(cursor_position);
+
+        cursor_position.set("查询历史".chars().count());
+        input.apply_external_cursor_position();
+
+        assert_eq!(input.cursor, "查询历史".chars().count());
+        assert_eq!(input.anchor, None);
+    }
+
+    #[test]
+    fn external_cursor_position_is_not_overwritten_when_bound() {
+        let text = signal(String::from("query"));
+        let cursor_position = signal(0usize);
+        let mut input = TextInput::new(text, String::new());
+        input.set_cursor_position_signal(cursor_position);
+        cursor_position.set(5);
+        input.apply_external_cursor_position();
+        assert_eq!(input.cursor, 5);
+        input.sync_cursor_position();
+        assert_eq!(cursor_position.get(), 5);
     }
 
     #[test]

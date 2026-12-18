@@ -13,7 +13,7 @@ use crate::icons::{
     IconExtractionRoute, ResultIconView, ShellIconCache, MAX_SHELL_EXTENSION_ICON_CACHE_ENTRIES,
     MAX_SHELL_ICON_CACHE_ENTRIES,
 };
-use crate::keyboard::{history_cursor_step, is_run_as_admin_key};
+use crate::keyboard::{history_cursor_step, is_run_as_admin_key, select_history_result};
 use crate::query::{
     merge_application_duplicates, normalize_built_in_executable_targets,
     preserve_everything_file_order, should_publish_initial_query_results, synthesize_path_result,
@@ -618,6 +618,45 @@ fn history_cursor_walks_older_and_newer_queries() {
     cursor = history_cursor_step(4, cursor, Key::Down);
     assert_eq!(cursor, Some(3));
     assert_eq!(history_cursor_step(0, cursor, Key::Up), None);
+}
+
+#[test]
+fn selecting_history_result_copies_selected_query_and_exits_history_mode() {
+    let history_mode = windui::prelude::signal(true);
+    let query = windui::prelude::signal(String::new());
+    let caret = windui::prelude::signal(0_usize);
+    let selected_id = windui::prelude::signal(String::from("history:older"));
+    let selected_index = windui::prelude::signal(0_usize);
+    let results = vec![
+        SearchResult {
+            id: String::from("history:newer"),
+            title: String::from("newer"),
+            subtitle: String::new(),
+            kind: ResultKind::File,
+            source: ResultSource::BuiltIn,
+            target: None,
+        },
+        SearchResult {
+            id: String::from("history:older"),
+            title: String::from("older"),
+            subtitle: String::new(),
+            kind: ResultKind::File,
+            source: ResultSource::BuiltIn,
+            target: None,
+        },
+    ];
+
+    assert!(select_history_result(
+        history_mode,
+        query,
+        caret,
+        &results,
+        selected_id,
+        selected_index,
+    ));
+    assert_eq!(query.get(), "older");
+    assert_eq!(caret.get(), "older".chars().count());
+    assert!(!history_mode.get());
 }
 
 #[test]

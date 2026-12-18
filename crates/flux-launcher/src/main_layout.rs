@@ -141,6 +141,7 @@ pub(crate) fn build_launcher_layout(context: LauncherLayoutContext) -> LauncherL
     let settings_for_rows = Arc::clone(shared_settings);
     let history_for_rows = Rc::clone(query_history);
     let history_mode_for_rows = history_mode;
+    let query_caret_position = signal(query.with(|text| text.chars().count()));
     let action_items_for_rows = action_items;
     let action_index_for_rows = action_index;
     let action_mode_for_rows = action_mode;
@@ -149,8 +150,6 @@ pub(crate) fn build_launcher_layout(context: LauncherLayoutContext) -> LauncherL
     let scroll_request_for_rows = signal(false);
     let settings_visible_for_rows = settings_visible;
     let window_size_slot_for_rows = Rc::clone(action_window_slot);
-    let query_caret_position = signal(query.with(|text| text.chars().count()));
-
     let search_placeholder = i18n_hub.tr(|| t!("search.placeholder").into_owned());
     let search_box = Element::text_input(query, search_placeholder)
         .cursor_position(query_caret_position)
@@ -204,6 +203,7 @@ pub(crate) fn build_launcher_layout(context: LauncherLayoutContext) -> LauncherL
             Arc::clone(&settings_for_rows),
             Rc::clone(&history_for_rows),
             history_mode_for_rows,
+            query_caret_position,
             recycle_bin_confirmation,
             settings_visible_for_rows,
             Rc::clone(&window_size_slot_for_rows),

@@ -350,6 +350,7 @@ pub(crate) fn result_row(
     settings: Arc<RwLock<Settings>>,
     query_history: Rc<RefCell<Vec<String>>>,
     history_mode: Signal<bool>,
+    query_caret_position: Signal<usize>,
     recycle_bin_confirmation: Signal<bool>,
     settings_visible: Signal<bool>,
     window_size_slot: Rc<RefCell<Option<WindowSizeHandle>>>,
@@ -477,7 +478,9 @@ pub(crate) fn result_row(
         )
         .on_click(move |ctx| {
             if history_mode.get() {
-                query.set(title.clone());
+                let selected_title = title.clone();
+                query_caret_position.set(selected_title.chars().count());
+                query.set(selected_title);
                 history_mode.set(false);
                 return;
             }
