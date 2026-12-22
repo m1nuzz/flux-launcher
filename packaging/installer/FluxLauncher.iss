@@ -59,6 +59,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "A
 [Files]
 Source: "flux-launcher.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; DestName: "THIRD-PARTY-NOTICES.md"; Flags: ignoreversion
+Source: "..\..\vendor\windui\LICENSE-MIT"; DestDir: "{app}\licenses\windui"; DestName: "LICENSE-MIT"; Flags: ignoreversion
+Source: "..\..\vendor\windui\LICENSE-APACHE"; DestDir: "{app}\licenses\windui"; DestName: "LICENSE-APACHE"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Flux Launcher CN"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\flux-launcher.ico"; IconIndex: 0

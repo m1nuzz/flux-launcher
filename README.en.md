@@ -189,7 +189,11 @@ Support Flux Launcher CN on [Ko-fi](https://ko-fi.com/m1nuz).
 
 ## License
 
-Flux Launcher CN is distributed under the [MIT License](LICENSE).
+Flux Launcher CN's own code is distributed under the [MIT License](LICENSE). This license does not cover dependencies or other third-party materials; their respective licenses and attribution notices continue to apply.
+
+This project is based on the MIT-licensed Flux Launcher code baseline `91e47eb` (2026-08-14), retaining the upstream copyright and license notices applicable to that baseline and its license grant. Later upstream license changes do not retroactively alter that prior MIT grant; this repository does not treat code from after the upstream license change as MIT or copy later upstream implementations on that basis.
+
+The bundled [WindUI](vendor/windui/) is a separate third-party component available under `MIT OR Apache-2.0`; see [third-party notices](THIRD-PARTY-NOTICES.md) for its author, license texts, and the status of local changes. The installer also includes this notice and WindUI's MIT and Apache-2.0 license texts. Other dependencies remain subject to their own terms; consult the repository lockfile, component declarations, and notices distributed with the package for the dependency information.
 
 ## References
 

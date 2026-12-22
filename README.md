@@ -195,9 +195,11 @@ Flux Launcher CN 正在积极开发中。`main` 分支可能包含尚未打包�
 
 ## 许可证
 
-Flux Launcher CN 依据 [MIT License](LICENSE) 分发。
+Flux Launcher CN 自有代码依据 [MIT License](LICENSE) 分发。此许可不覆盖依赖及其他第三方材料；各自许可和归属声明继续适用。
 
-本项目基于 [m1nuzz/flux-launcher](https://github.com/m1nuzz/flux-launcher) 开发，并保留上游项目的 MIT License 与相应版权声明。
+本项目基于 Flux Launcher 在 MIT 许可时期的代码基线 `91e47eb`（2026-08-14）开发，并保留适用于该基线及其许可范围的上游版权与许可声明。上游后续更改许可不追溯改变该既有 MIT 许可授予；本仓库不会因此将上游许可变更后的代码自动视为 MIT 内容，也不据此复制其后续实现。
+
+内嵌的 [WindUI](vendor/windui/) 是独立第三方组件，按其 `MIT OR Apache-2.0` 双许可提供；WindUI 的作者、许可文本及组件自身的修改状态见[第三方许可与来源说明](THIRD-PARTY-NOTICES.md)。分发安装包时也会附带该说明和 WindUI 的 MIT、Apache-2.0 许可文本。其他依赖仍按各自许可条款分发，完整依赖清单以仓库锁文件、组件声明和随包告知为准。
 
 ## 参考资料
 

@@ -45,6 +45,14 @@ $launcher = Join-Path $buildPath "flux-launcher.exe"
 if (-not (Test-Path $launcher)) {
     throw "Release launcher was not found at $launcher"
 }
+$thirdPartyNotices = Join-Path $repoRoot "THIRD-PARTY-NOTICES.md"
+$winduiLicenseMit = Join-Path $repoRoot "vendor/windui/LICENSE-MIT"
+$winduiLicenseApache = Join-Path $repoRoot "vendor/windui/LICENSE-APACHE"
+foreach ($licenseFile in @($thirdPartyNotices, $winduiLicenseMit, $winduiLicenseApache)) {
+    if (-not (Test-Path -LiteralPath $licenseFile -PathType Leaf)) {
+        throw "Required third-party license material was not found: $licenseFile"
+    }
+}
 
 New-Item -ItemType Directory -Force -Path $outputPath | Out-Null
 if (-not $DisplayVersion) {
@@ -62,4 +70,8 @@ if (-not (Test-Path $builtInstaller)) {
 
 Copy-Item $builtInstaller (Join-Path $outputPath $installerName) -Force
 Copy-Item $launcher (Join-Path $outputPath $portableName) -Force
+Copy-Item $thirdPartyNotices (Join-Path $outputPath "THIRD-PARTY-NOTICES.md") -Force
+New-Item -ItemType Directory -Force -Path (Join-Path $outputPath "licenses/windui") | Out-Null
+Copy-Item $winduiLicenseMit (Join-Path $outputPath "licenses/windui/LICENSE-MIT") -Force
+Copy-Item $winduiLicenseApache (Join-Path $outputPath "licenses/windui/LICENSE-APACHE") -Force
 Get-ChildItem $outputPath -File | Get-FileHash -Algorithm SHA256 | Format-Table -AutoSize
