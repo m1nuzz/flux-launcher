@@ -2,16 +2,18 @@
 
 Flux Launcher is prepared for submission to the [Windows Package Manager Community Repository](https://github.com/microsoft/winget-pkgs). The Community Repository requires a multi-file manifest set, a stable version-specific installer URL, an installer SHA256, and unattended installation support.
 
-The seed manifest for the first stable package is under `manifests/l/lvxingqi/FluxLauncherCN/0.1.0/`. It uses the package identity `lvxingqi.FluxLauncherCN` consistently in the directory, filenames, and YAML identifiers. The seed targets the initial stable `v0.1.0`, not a beta release. A WinGet submission PR should contain only the three manifest files for one package version.
+The checked-in `manifests/l/lvxingqi/FluxLauncherCN/0.1.0/` directory is a historical seed for the initial stable `v0.1.0`, not the current release manifest. For each stable release, generate a version-specific manifest set with the release version, stable tag, and SHA256 of the published installer. It uses the package identity `lvxingqi.FluxLauncherCN` consistently in the directory, filenames, and YAML identifiers. A WinGet submission PR should contain only the three manifest files for one package version.
 
 To generate a manifest set for a future stable release on a Windows runner:
 
 ```powershell
 $hash = (Get-FileHash .\FluxLauncherCN-Setup.exe -Algorithm SHA256).Hash
 .\scripts\generate-winget-manifest.ps1 `
-  -Version 0.1.0 `
+  -Version 0.2.0 `
   -InstallerSha256 $hash
 ```
+
+Use the SHA256 of the published `v0.2.0` installer; the value must be calculated from the downloaded release asset, not copied from an earlier build.
 
 Before opening a pull request, validate the directory with `winget validate --manifest <manifest-directory>`, then test installation with `winget install --manifest <manifest-directory>` or the repository's Windows Sandbox test. The installer URL must be a stable, version-specific publisher release URL; beta assets are not suitable for a Community Repository manifest.
 
@@ -25,15 +27,6 @@ Configure a dedicated GitHub Actions secret named `WINGET_GITHUB_TOKEN`. The tok
 
 The first submission may require completing Microsoft's Contributor License Agreement in the official PR. The workflow automates branch and PR creation; it does not bypass Microsoft review, CLA checks, repository validation, installer policy checks, or SmartScreen reputation requirements.
 
-## Release signing
+## Windows release signing
 
-The stable release workflow can sign `FluxLauncherCN-Setup.exe`, `FluxLauncher-Portable.exe`, and the native fixture before publishing them. Signing is optional for beta workflow runs and required for stable workflow runs. Configure the following GitHub Actions secrets before dispatching a stable release:
-
-| Name | Purpose |
-| --- | --- |
-| `WINDOWS_SIGNING_CERTIFICATE_BASE64` | Base64-encoded PFX/PKCS#12 certificate containing the release signing certificate and private key |
-| `WINDOWS_SIGNING_CERTIFICATE_PASSWORD` | Password for the PFX certificate |
-
-The optional repository variable `WINDOWS_TIMESTAMP_URL` overrides the default RFC 3161 timestamp service. The private key must never be committed to the repository or placed in release assets.
-
-Authenticode signing identifies the publisher and helps SmartScreen build reputation across releases signed with the same identity. It does not guarantee that a new file will avoid an initial SmartScreen warning: reputation also depends on clean download history. EV certificates do not provide an automatic SmartScreen bypass.
+Windows release artifacts are not Authenticode-signed. Stable release and WinGet submission do not require a signing certificate or signing-related GitHub Actions secrets. Unsigned downloads may show a Windows SmartScreen reputation warning.

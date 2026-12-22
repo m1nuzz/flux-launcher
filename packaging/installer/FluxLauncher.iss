@@ -5,7 +5,7 @@
 #endif
 #ifndef DisplayVersion
 ; 完整显示版本，可含 SemVer 预发布标识（如 0.2.0-beta.1）；由 build-installer.ps1 传入。
-#define DisplayVersion "0.2.0-beta.1"
+#define DisplayVersion "0.2.0"
 #endif
 #ifndef BuildDir
 #define BuildDir "target\x86_64-pc-windows-msvc\release"

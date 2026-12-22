@@ -6,12 +6,11 @@
 .DESCRIPTION
     Extracts every secrets.NAME and vars.NAME reference from the workflow YAML
     files and fails when a name is outside the canonical allowlist. This catches
-    typos such as a misspelled WINDOWS_SIGNING_CERTIFICATE_BASE64 that would
-    otherwise only surface at release time. Whether a canonical name is actually
+    typos in secret names that would otherwise only surface at release time.
+    Whether a canonical name is actually
     configured in the repository is intentionally not a failure: the workflows
     guard the absence themselves (the WinGet submission fails fast without
-    WINGET_GITHUB_TOKEN and the release workflow only signs stable builds), so
-    the script only reports the configured status.
+    WINGET_GITHUB_TOKEN), so the script only reports the configured status.
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -23,13 +22,9 @@ param(
 
 # 保持与 AGENTS.md 第 20 节一致：新增或改名时必须同步该节。
 $canonicalSecrets = @(
-    'WINGET_GITHUB_TOKEN',
-    'WINDOWS_SIGNING_CERTIFICATE_BASE64',
-    'WINDOWS_SIGNING_CERTIFICATE_PASSWORD'
+    'WINGET_GITHUB_TOKEN'
 )
-$canonicalVariables = @(
-    'WINDOWS_TIMESTAMP_URL'
-)
+$canonicalVariables = @()
 
 $files = @(Get-ChildItem $WorkflowDirectory -Filter '*.yml' -File)
 if ($files.Count -eq 0) {

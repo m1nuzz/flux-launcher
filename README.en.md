@@ -177,7 +177,7 @@ Flux Launcher CN uses the WinGet PackageIdentifier `lvxingqi.FluxLauncherCN`.
 
 The project maintains a schema 1.12 multi-file WinGet manifest seed under [`packaging/winget/manifests`](packaging/winget/manifests), and [`scripts/generate-winget-manifest.ps1`](scripts/generate-winget-manifest.ps1) derives the version, download URL, SHA256, and display version fields from the stable release information.
 
-The release workflow signs stable Windows artifacts only when the encrypted `WINDOWS_SIGNING_CERTIFICATE_BASE64` and `WINDOWS_SIGNING_CERTIFICATE_PASSWORD` secrets are configured. Beta builds remain usable without signing because they are testing artifacts. Authenticode signing provides a verified publisher identity and helps reputation accumulate across releases, but Microsoft SmartScreen can still show an initial warning for a new file until its hash or publisher reputation has sufficient clean download history. See [`packaging/winget/README.md`](packaging/winget/README.md) for the validation and release-signing procedure.
+Stable and beta Windows artifacts are not Authenticode-signed, and no signing certificate needs to be configured. Unsigned files may show a Windows SmartScreen reputation warning. See [`packaging/winget/README.md`](packaging/winget/README.md) for WinGet manifest validation and submission.
 
 ## Project status
 

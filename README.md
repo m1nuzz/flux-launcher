@@ -185,9 +185,9 @@ Flux Launcher CN 的 WinGet PackageIdentifier 为 `lvxingqi.FluxLauncherCN`。
 
 WinGet 仅针对稳定版 GitHub Release，不使用 beta/prerelease，也不使用可变的 `latest` 下载地址。
 
-稳定版 Windows 产物可在配置签名证书后执行 Authenticode 签名。签名用于提供发布者身份并帮助建立发布信誉，但新文件仍可能受到 SmartScreen 初始信誉提示影响。Beta 构建无需签名即可作为测试产物使用。
+稳定版和 Beta 版 Windows 产物均不进行 Authenticode 签名，也不需要配置签名证书。未签名文件可能显示 Windows SmartScreen 信誉提示。
 
-验证与发布签名流程见 [`packaging/winget/README.md`](packaging/winget/README.md)。
+WinGet 清单验证与提交流程见 [`packaging/winget/README.md`](packaging/winget/README.md)。
 
 ## 项目状态
 
