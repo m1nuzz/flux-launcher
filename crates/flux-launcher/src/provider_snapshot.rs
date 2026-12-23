@@ -1745,8 +1745,10 @@ mod tests {
 
     #[test]
     fn frequent_old_cmd_is_injected_above_newer_everything_rows() {
-        let mut settings = Settings::default();
-        settings.prioritize_frequent_apps = true;
+        let mut settings = Settings {
+            prioritize_frequent_apps: true,
+            ..Default::default()
+        };
         let now = now_unix();
         for _ in 0..4 {
             settings.record_launch_at(
@@ -1799,8 +1801,10 @@ mod tests {
 
     #[test]
     fn pinned_and_remembered_files_are_injected_when_old() {
-        let mut settings = Settings::default();
-        settings.remember_query_picks = true;
+        let mut settings = Settings {
+            remember_query_picks: true,
+            ..Default::default()
+        };
         settings.add_priority(flux_core::PriorityEntry {
             id: String::from(r"file:C:\Old\report-keep.txt"),
             title: String::from("report-keep"),
@@ -1872,8 +1876,10 @@ mod tests {
         let new_prefix = everything_file(r"C:\New\report-z.txt");
         let new_exact = everything_file(r"C:\New\report");
         let old_used = everything_file(r"C:\Old\report-old.txt");
-        let mut settings = Settings::default();
-        settings.remember_query_picks = true;
+        let settings = Settings {
+            remember_query_picks: true,
+            ..Default::default()
+        };
         let providers = providers_with_history(
             settings,
             &[r"C:\Old\report-old.txt"],
@@ -1943,8 +1949,10 @@ mod tests {
             everything_file(r"C:\New\script-a.txt"),
             everything_file(r"C:\New\script-b.txt"),
         ];
-        let mut settings = Settings::default();
-        settings.remember_query_picks = true;
+        let mut settings = Settings {
+            remember_query_picks: true,
+            ..Default::default()
+        };
         settings.remember_file_pick(
             "script",
             &remembered.id,
@@ -1976,9 +1984,11 @@ mod tests {
 
         // Toggle 1 ON (picks still on): the frequent .cmd joins candidates
         // and its usage boost applies.
-        let mut settings = Settings::default();
-        settings.remember_query_picks = true;
-        settings.prioritize_frequent_apps = true;
+        let mut settings = Settings {
+            remember_query_picks: true,
+            prioritize_frequent_apps: true,
+            ..Default::default()
+        };
         settings.remember_file_pick(
             "script",
             &remembered.id,
