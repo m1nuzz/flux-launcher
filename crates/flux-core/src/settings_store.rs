@@ -134,6 +134,8 @@ mod tests {
             launcher_height: 520,
             clear_query_on_activation: false,
             prioritize_frequent_files: true,
+            prioritize_frequent_apps: true,
+            remember_query_picks: true,
             start_with_windows: false,
             auto_enable_everything: false,
             everything_install_prompt_seen: true,

@@ -189,10 +189,23 @@ pub struct Settings {
     #[serde(default = "enabled_by_default")]
     pub clear_query_on_activation: bool,
     /// Rank ordinary files by match quality and launch history instead of
-    /// Everything's modified-date order. Applications always use usage
-    /// ranking; this switch only affects `ResultKind::File`.
+    /// Everything's modified-date order. This switch only affects
+    /// `ResultKind::File`; applications have their own
+    /// `prioritize_frequent_apps` switch.
     #[serde(default = "disabled_by_default")]
     pub prioritize_frequent_files: bool,
+    /// Rank application results (including `.cmd`, `.bat` and `.url`
+    /// shortcuts surfaced as applications) by match quality and launch
+    /// history. Off keeps application results ordered by match quality
+    /// only.
+    #[serde(default = "disabled_by_default")]
+    pub prioritize_frequent_apps: bool,
+    /// Lift the exact result chosen last time when the same query is typed
+    /// again. Applies to application and file results alike; the picks are
+    /// recorded regardless of the ranking switches and only their ordering
+    /// effect is gated here.
+    #[serde(default = "disabled_by_default")]
+    pub remember_query_picks: bool,
     #[serde(default = "enabled_by_default")]
     pub start_with_windows: bool,
     #[serde(default = "enabled_by_default")]
@@ -263,6 +276,8 @@ impl Default for Settings {
             launcher_height: DEFAULT_LAUNCHER_HEIGHT,
             clear_query_on_activation: true,
             prioritize_frequent_files: false,
+            prioritize_frequent_apps: false,
+            remember_query_picks: false,
             start_with_windows: true,
             auto_enable_everything: true,
             everything_install_prompt_seen: false,
@@ -1012,7 +1027,10 @@ mod tests {
 
     #[test]
     fn new_settings_default_to_off_and_legacy_json_loads() {
-        assert!(!Settings::default().prioritize_frequent_files);
+        let defaults = Settings::default();
+        assert!(!defaults.prioritize_frequent_files);
+        assert!(!defaults.prioritize_frequent_apps);
+        assert!(!defaults.remember_query_picks);
         let legacy: Settings = serde_json::from_str(
             r#"{
                 "query_history": ["steam"],
@@ -1023,6 +1041,8 @@ mod tests {
         )
         .unwrap();
         assert!(!legacy.prioritize_frequent_files);
+        assert!(!legacy.prioritize_frequent_apps);
+        assert!(!legacy.remember_query_picks);
         assert!(legacy.query_file_picks.is_empty());
         assert!(legacy.history_selection_times.is_empty());
         assert_eq!(legacy.launch_counts["application:steam"].count, 4);
