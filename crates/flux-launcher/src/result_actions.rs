@@ -178,7 +178,6 @@ pub(crate) fn quoted_result_path(result: &SearchResult) -> Option<String> {
     Some(format!("\"{target}\""))
 }
 
-#[cfg(windows)]
 /// Copy actions write the real clipboard. Under `cfg(test)` the headless
 /// handler tests only need `executed == true`, so every clipboard write is
 /// inert and a unit test run can never clobber the user's clipboard — the
@@ -187,6 +186,7 @@ pub(crate) fn clipboard_test_mode() -> bool {
     cfg!(test)
 }
 
+#[cfg(windows)]
 pub(crate) fn copy_result_file(result: &SearchResult) -> bool {
     let Some(path) = result.target.as_deref() else {
         return false;
