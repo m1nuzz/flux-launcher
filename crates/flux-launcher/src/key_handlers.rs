@@ -535,6 +535,7 @@ pub(crate) fn register_key_handlers(
                 if let Some(target) = result.target.as_deref() {
                     record_launch(
                         &settings_for_history_for_keys,
+                        true,
                         &result.id,
                         &result.title,
                         result_launch_target(&result),
@@ -652,15 +653,14 @@ pub(crate) fn register_key_handlers(
                                         baseline.as_ref(),
                                     );
                                 }
-                                if action_opens_result(&action.kind) {
-                                    record_launch(
-                                        &settings_for_history_for_keys,
-                                        &result.id,
-                                        &result.title,
-                                        result_launch_target(&result),
-                                        stats_top_for_keys,
-                                    );
-                                }
+                                record_launch(
+                                    &settings_for_history_for_keys,
+                                    action_opens_result(&action.kind),
+                                    &result.id,
+                                    &result.title,
+                                    result_launch_target(&result),
+                                    stats_top_for_keys,
+                                );
                                 window_op_for_keys.hide_window();
                             }
                         }
@@ -703,6 +703,7 @@ pub(crate) fn register_key_handlers(
                         );
                         record_launch(
                             &settings_for_history_for_keys,
+                            true,
                             &result.id,
                             &result.title,
                             result_launch_target(&result),
@@ -824,6 +825,7 @@ pub(crate) fn register_key_handlers(
                     } else if result.id == "open-recycle-bin" {
                         record_launch(
                             &settings_for_history_for_keys,
+                            true,
                             &result.id,
                             &result.title,
                             result_launch_target(&result),
@@ -842,6 +844,7 @@ pub(crate) fn register_key_handlers(
                         );
                         record_launch(
                             &settings_for_history_for_keys,
+                            true,
                             &result.id,
                             &result.title,
                             result_launch_target(&result),
@@ -853,15 +856,14 @@ pub(crate) fn register_key_handlers(
                         plugin_actions_for_keys.borrow().get(&result.id).cloned()
                     {
                         // Copying a calculator answer is not a launch.
-                        if plugin_action_opens(&action) {
-                            record_launch(
-                                &settings_for_history_for_keys,
-                                &result.id,
-                                &result.title,
-                                result_launch_target(&result),
-                                stats_top_for_keys,
-                            );
-                        }
+                        record_launch(
+                            &settings_for_history_for_keys,
+                            plugin_action_opens(&action),
+                            &result.id,
+                            &result.title,
+                            result_launch_target(&result),
+                            stats_top_for_keys,
+                        );
                         plugins::execute_async(action);
                         window_op_for_keys.hide_window();
                     }

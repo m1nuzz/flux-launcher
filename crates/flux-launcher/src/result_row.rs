@@ -255,20 +255,19 @@ pub(crate) fn result_row(
             );
             // Only a click that really opens or runs something counts as a
             // launch; copying text or a dead row must not feed ranking.
-            if target.is_some()
+            let records = target.is_some()
                 || plugin_actions
                     .borrow()
                     .get(&id)
-                    .is_some_and(plugin_action_opens)
-            {
-                record_launch(
-                    &settings,
-                    &id,
-                    &title,
-                    result_launch_target(&result_for_actions),
-                    stats_top,
-                );
-            }
+                    .is_some_and(plugin_action_opens);
+            record_launch(
+                &settings,
+                records,
+                &id,
+                &title,
+                result_launch_target(&result_for_actions),
+                stats_top,
+            );
             if let Some(target) = target.as_deref() {
                 launch::open_path_async(target);
                 ctx.hide_window();

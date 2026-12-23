@@ -52,21 +52,53 @@ pub(crate) fn result_launch_target(result: &SearchResult) -> Option<&str> {
         .flatten()
 }
 
-/// Record one launch of an opened result for the top-opened list. Call it
-/// wherever the launcher actually opens something (Enter on a result, row
-/// click, run-as-admin, open-location); pure action executions without an
-/// open and confirmation rows stay out.
+/// Pure in-memory usage ranking for one executed action. `records` is the
+/// caller's launch gate — `action_opens_result` for the action bar,
+/// `plugin_action_opens` for plain Enter on a plugin row, and unconditional
+/// for real opens (a target row, open location, run-as-admin). Passing false
+/// must leave the state untouched, so copying never reaches Top opened. The
+/// Top opened signal and the disk save stay with the caller, so unit tests
+/// never write the real settings file.
+pub(crate) fn update_launch_counts_on_action(
+    settings: &mut Settings,
+    records: bool,
+    id: &str,
+    title: &str,
+    target: Option<&str>,
+    now_unix: u64,
+) {
+    if records {
+        settings.record_launch_at(id, title, target, now_unix);
+    }
+}
+
+/// Record one launch of an opened result for the top-opened list. `records`
+/// is the launch gate: true only when the action actually opens or runs the
+/// result (Enter on a result, row click, run-as-admin, open-location); pure
+/// action executions without an open and confirmation rows pass false and
+/// leave the usage state untouched.
 pub(crate) fn record_launch(
     settings: &Arc<RwLock<Settings>>,
+    records: bool,
     id: &str,
     title: &str,
     target: Option<&str>,
     stats_top: Signal<String>,
 ) {
+    if !records {
+        return;
+    }
     let Ok(mut settings_guard) = settings.write() else {
         return;
     };
-    settings_guard.record_launch_at(id, title, target, flux_core::now_unix());
+    update_launch_counts_on_action(
+        &mut settings_guard,
+        records,
+        id,
+        title,
+        target,
+        flux_core::now_unix(),
+    );
     let counts = settings_guard.launch_counts.clone();
     drop(settings_guard);
     stats_top.set(super::settings_stats::top_launches_block(&counts));
@@ -235,6 +267,8 @@ pub(crate) fn set_game_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::{plugin_action_opens, PluginAction};
+    use crate::result_actions::{action_opens_result, ActionKind};
 
     fn file_row(path: &str) -> SearchResult {
         let name = path.rsplit('\\').next().unwrap_or(path);
@@ -412,5 +446,111 @@ mod tests {
             Some(&base)
         ));
         assert!(settings.file_pick_for("report").is_none());
+    }
+
+    // The launch gate mirrors the manual beta checklist: Top opened must not
+    // move for copies, must grow for a web result and for a plain application
+    // open. The tests run the same gate expressions the key handlers use.
+
+    #[test]
+    fn calculator_enter_and_copy_actions_leave_top_opened_unchanged() {
+        let mut settings = Settings::default();
+        let now = flux_core::now_unix();
+
+        // Plain Enter on the calculator row runs its CopyText plugin action.
+        let calc_action = PluginAction::CopyText(String::from("2"));
+        update_launch_counts_on_action(
+            &mut settings,
+            plugin_action_opens(&calc_action),
+            "builtin:calculator",
+            "= 2",
+            None,
+            now,
+        );
+        // Action-bar copy actions on file rows.
+        update_launch_counts_on_action(
+            &mut settings,
+            action_opens_result(&ActionKind::CopyFile),
+            "file:c:\\notes\\plan.txt",
+            "plan.txt",
+            Some(r"C:\Notes\plan.txt"),
+            now,
+        );
+        update_launch_counts_on_action(
+            &mut settings,
+            action_opens_result(&ActionKind::CopyFolderPath),
+            "file:c:\\notes",
+            "Notes",
+            Some(r"C:\Notes"),
+            now,
+        );
+        update_launch_counts_on_action(
+            &mut settings,
+            action_opens_result(&ActionKind::CopyName),
+            "file:c:\\notes\\plan.txt",
+            "plan.txt",
+            Some(r"C:\Notes\plan.txt"),
+            now,
+        );
+
+        assert!(
+            settings.launch_counts.is_empty(),
+            "copy executions must never reach Top opened"
+        );
+        assert_eq!(
+            crate::settings_stats::top_launches_block(&settings.launch_counts),
+            "No data yet."
+        );
+    }
+
+    #[test]
+    fn enter_on_web_result_reaches_top_opened() {
+        let mut settings = Settings::default();
+        let action = PluginAction::OpenUrl(String::from("https://www.google.com/search?q=probe"));
+
+        update_launch_counts_on_action(
+            &mut settings,
+            plugin_action_opens(&action),
+            "builtin:google-search",
+            "Search Google for: probe",
+            None,
+            flux_core::now_unix(),
+        );
+
+        let entry = settings
+            .launch_counts
+            .get("builtin:google-search")
+            .expect("web result must be ranked after Enter");
+        assert_eq!(entry.count, 1);
+        let top = crate::settings_stats::top_launches_block(&settings.launch_counts);
+        assert!(
+            top.contains("Search Google for: probe"),
+            "Top opened must show the web row, got: {top}"
+        );
+    }
+
+    #[test]
+    fn enter_on_application_reaches_top_opened() {
+        let mut settings = Settings::default();
+        update_launch_counts_on_action(
+            &mut settings,
+            true,
+            "application:target:c:\\windows\\notepad.exe",
+            "Notepad",
+            Some(r"C:\Windows\notepad.exe"),
+            flux_core::now_unix(),
+        );
+
+        let entry = settings
+            .launch_counts
+            .get("application:target:c:\\windows\\notepad.exe")
+            .expect("application open must be ranked");
+        assert_eq!(entry.count, 1);
+        assert_eq!(entry.target.as_deref(), Some(r"C:\Windows\notepad.exe"));
+        let top = crate::settings_stats::top_launches_block(&settings.launch_counts);
+        assert!(
+            top.contains("Notepad"),
+            "Top opened must show the application, got: {top}"
+        );
     }
 }
