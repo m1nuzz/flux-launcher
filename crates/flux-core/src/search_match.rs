@@ -856,6 +856,8 @@ mod tests {
             empty_selections(),
             empty_picks(),
             false,
+            true,
+            false,
             1_000,
         );
         rank_results_with_context("ChatGPT", &mut results, &context);
@@ -886,6 +888,8 @@ mod tests {
             &selections,
             empty_picks(),
             false,
+            false,
+            true,
             1_000,
         );
         rank_results_with_context("chatgpt", &mut results, &context);
@@ -894,7 +898,7 @@ mod tests {
     }
 
     #[test]
-    fn file_pick_boosts_a_file_only_while_file_usage_ranking_is_off() {
+    fn file_pick_boosts_the_chosen_file_in_both_ranking_modes() {
         let remembered = everything_file_row(r"C:\Reports\old.txt", "old.txt", r"C:\Reports");
         let newer = everything_file_row(r"C:\Reports\new.txt", "new.txt", r"C:\Reports");
         let mut picks = HashMap::new();
@@ -906,6 +910,7 @@ mod tests {
                 updated_unix: 500,
             },
         );
+        // OFF + picks on: the chosen file tops the newest-first order.
         let mut results = vec![newer.clone(), remembered.clone()];
         let off = RankingContext::new(
             &[],
@@ -913,11 +918,15 @@ mod tests {
             empty_selections(),
             &picks,
             false,
+            false,
+            true,
             1_000,
         );
         rank_results_with_context("report", &mut results, &off);
         assert_eq!(results[0].id, remembered.id);
 
+        // ON + picks on: the remembered choice still wins over frequency
+        // (preferred outranks the usage key by contract).
         let mut results = vec![newer.clone(), remembered.clone()];
         let on = RankingContext::new(
             &[],
@@ -925,12 +934,29 @@ mod tests {
             empty_selections(),
             &picks,
             true,
+            false,
+            true,
             1_000,
         );
         rank_results_with_context("report", &mut results, &on);
+        assert_eq!(results[0].id, remembered.id);
+
+        // Picks memory off: no boost in either mode.
+        let mut results = vec![newer.clone(), remembered.clone()];
+        let picks_off = RankingContext::new(
+            &[],
+            empty_launches(),
+            empty_selections(),
+            &picks,
+            true,
+            false,
+            false,
+            1_000,
+        );
+        rank_results_with_context("report", &mut results, &picks_off);
         assert_eq!(
             results[0].id, newer.id,
-            "picks are ignored when file ranking is on"
+            "picks are ignored when pick memory is off"
         );
     }
 
@@ -946,6 +972,8 @@ mod tests {
             &launch_counts,
             empty_selections(),
             empty_picks(),
+            false,
+            false,
             false,
             1_000,
         );
@@ -970,6 +998,8 @@ mod tests {
             empty_selections(),
             empty_picks(),
             true,
+            false,
+            false,
             1_000,
         );
         rank_results_with_context("report", &mut results, &on);
@@ -998,6 +1028,8 @@ mod tests {
             empty_selections(),
             empty_picks(),
             true,
+            true,
+            false,
             1_000,
         );
         rank_results_with_context("tool", &mut results, &context);
@@ -1026,6 +1058,8 @@ mod tests {
             &launch_counts,
             &selections,
             empty_picks(),
+            true,
+            true,
             true,
             1_000,
         );

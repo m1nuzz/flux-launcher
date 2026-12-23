@@ -60,6 +60,8 @@ pub struct RankingContext<'a> {
     pub history_selections: Option<&'a HashMap<String, String>>,
     pub file_picks: Option<&'a HashMap<String, FilePick>>,
     pub prioritize_frequent_files: bool,
+    pub prioritize_frequent_apps: bool,
+    pub remember_query_picks: bool,
     pub now_unix: u64,
 }
 
@@ -70,6 +72,8 @@ impl<'a> RankingContext<'a> {
         history_selections: &'a HashMap<String, String>,
         file_picks: &'a HashMap<String, FilePick>,
         prioritize_frequent_files: bool,
+        prioritize_frequent_apps: bool,
+        remember_query_picks: bool,
         now_unix: u64,
     ) -> Self {
         Self {
@@ -78,6 +82,8 @@ impl<'a> RankingContext<'a> {
             history_selections: Some(history_selections),
             file_picks: Some(file_picks),
             prioritize_frequent_files,
+            prioritize_frequent_apps,
+            remember_query_picks,
             now_unix,
         }
     }
@@ -89,6 +95,8 @@ impl<'a> RankingContext<'a> {
             history_selections: None,
             file_picks: None,
             prioritize_frequent_files: false,
+            prioritize_frequent_apps: false,
+            remember_query_picks: false,
             now_unix: 0,
         }
     }
@@ -201,7 +209,7 @@ impl SearchResult {
         } else {
             (1, 0)
         };
-        let preferred = if query.is_empty() {
+        let preferred = if query.is_empty() || !context.remember_query_picks {
             1
         } else if is_application {
             let chosen = context
@@ -209,7 +217,7 @@ impl SearchResult {
                 .and_then(|selections| selections.get(&query))
                 .is_some_and(|id| id == &self.id);
             u8::from(!chosen)
-        } else if is_file && !context.prioritize_frequent_files {
+        } else if is_file {
             let chosen = context
                 .file_picks
                 .and_then(|picks| picks.get(&query))
@@ -220,7 +228,9 @@ impl SearchResult {
         };
         let usage_score = if query.is_empty() {
             0
-        } else if is_application || (is_file && context.prioritize_frequent_files) {
+        } else if (is_application && context.prioritize_frequent_apps)
+            || (is_file && context.prioritize_frequent_files)
+        {
             context
                 .launch_counts
                 .and_then(|counts| counts.get(&self.id))

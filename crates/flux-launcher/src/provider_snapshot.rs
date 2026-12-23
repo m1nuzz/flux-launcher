@@ -204,6 +204,12 @@ impl ProviderResults {
             prioritize_frequent_files: settings_guard
                 .as_ref()
                 .is_some_and(|settings| settings.prioritize_frequent_files),
+            prioritize_frequent_apps: settings_guard
+                .as_ref()
+                .is_some_and(|settings| settings.prioritize_frequent_apps),
+            remember_query_picks: settings_guard
+                .as_ref()
+                .is_some_and(|settings| settings.remember_query_picks),
             now_unix: now_unix(),
         };
         let mut seen_ids = HashSet::new();
@@ -1785,6 +1791,7 @@ mod tests {
     #[test]
     fn pinned_and_remembered_files_are_injected_when_old() {
         let mut settings = Settings::default();
+        settings.remember_query_picks = true;
         settings.add_priority(flux_core::PriorityEntry {
             id: String::from(r"file:C:\Old\report-keep.txt"),
             title: String::from("report-keep"),
@@ -1856,7 +1863,8 @@ mod tests {
         let new_prefix = everything_file(r"C:\New\report-z.txt");
         let new_exact = everything_file(r"C:\New\report");
         let old_used = everything_file(r"C:\Old\report-old.txt");
-        let settings = Settings::default();
+        let mut settings = Settings::default();
+        settings.remember_query_picks = true;
         let providers = providers_with_history(
             settings,
             &[r"C:\Old\report-old.txt"],
@@ -1956,19 +1964,23 @@ mod tests {
     }
 
     #[test]
-    fn on_mode_ignores_file_picks_without_clearing_them_and_clear_history_resets() {
+    fn on_mode_applies_file_picks_without_clearing_them_and_clear_history_resets() {
         let new_row = everything_file(r"C:\New\report-z.txt");
         let old_row = everything_file(r"C:\Old\report-old.txt");
         let mut settings = Settings::default();
         settings.remember_file_pick("report", &old_row.id, r"C:\Old\report-old.txt", now_unix());
         settings.prioritize_frequent_files = true;
+        settings.remember_query_picks = true;
         let providers = providers_with_history(
             settings,
             &[r"C:\Old\report-old.txt"],
             vec![new_row.clone(), old_row.clone()],
         );
+        // ON + picks on: the remembered choice still outranks newer rows
+        // (preferred outranks the usage key by contract)...
         let merged = providers.merged("report", &[]);
-        assert_eq!(merged[0].id, new_row.id);
+        assert_eq!(merged[0].id, old_row.id);
+        // ...and ranking never clears the stored pick.
         assert!(providers
             .settings
             .as_ref()

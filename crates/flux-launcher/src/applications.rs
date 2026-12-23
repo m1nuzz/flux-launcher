@@ -128,6 +128,8 @@ impl ApplicationWorker {
                             history_selections: Some(&guard.history_selections),
                             file_picks: Some(&guard.query_file_picks),
                             prioritize_frequent_files: guard.prioritize_frequent_files,
+                            prioritize_frequent_apps: guard.prioritize_frequent_apps,
+                            remember_query_picks: guard.remember_query_picks,
                             now_unix: now_unix(),
                         };
                         catalog.search_with_context(&request.query, &context)
@@ -470,6 +472,8 @@ mod tests {
             history_selections: Some(&selections),
             file_picks: Some(&picks),
             prioritize_frequent_files: false,
+            prioritize_frequent_apps: true,
+            remember_query_picks: false,
             now_unix: now,
         };
         let ranked = catalog.search_with_context("tool", &context);
