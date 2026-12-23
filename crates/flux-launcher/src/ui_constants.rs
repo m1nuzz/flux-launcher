@@ -75,10 +75,15 @@ pub(crate) const LAUNCHER_FONT_FAMILY: &str = "Segoe UI Variable";
 /// shave a few milliseconds off typing.
 pub(crate) const SEARCH_INTERVAL: Duration = Duration::from_millis(16);
 // Slow providers (Everything/plugins/native) fire for a settled query
-// generation (Flow's SearchDelayTime default is 150ms). Zero disables the
-// wait: every generation fans out on the next tick; the commit guards still
-// suppress duplicate publishes. Applications always stay immediate.
-pub(crate) const SLOW_PROVIDER_DEBOUNCE_MS: u64 = 0;
+// generation (Flow's SearchDelayTime default is 150ms). Measured on an 8.5M
+// item Everything index, one query costs ~0.5-0.7 s of Everything CPU whether
+// the prefix has one letter or ten: the index scan dominates, so asking on
+// every keystroke of a fast-typed word burned 4.4 s of CPU for prefixes nobody
+// reads. While changes follow each other inside this window the tick defers
+// the request and asks once when the typing pauses; a change that arrives at
+// or after the window is a pause and fires immediately. Applications always
+// stay immediate.
+pub(crate) const SLOW_PROVIDER_DEBOUNCE_MS: u64 = 150;
 // One letter matches a large share of the index, and Everything's date sort is a
 // full sort of every match, so single-character prefixes are not sent at all.
 pub(crate) const EVERYTHING_MIN_QUERY_LEN: usize = 2;

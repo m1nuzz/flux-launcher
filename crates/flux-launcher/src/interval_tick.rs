@@ -816,6 +816,11 @@ pub(crate) fn register_interval(
         let now_ms = search_clock.elapsed().as_millis() as u64;
         let query_changed = next_query != last_query;
         let has_query = !next_query.trim().is_empty();
+        let typing_burst = everything_request_deferred(
+            &last_query,
+            now_ms.saturating_sub(last_query_change_ms),
+            SLOW_PROVIDER_DEBOUNCE_MS,
+        );
         if query_changed {
             last_query = next_query.clone();
             last_query_change_ms = now_ms;
@@ -838,17 +843,27 @@ pub(crate) fn register_interval(
                 slow_sent_sequence = sequence;
                 // Normally the change tick already asked; this covers a query that
                 // became eligible without changing (Everything auto-enabled while
-                // the text stood still).
-                if everything_sent_sequence != sequence
-                    && auto_enable_everything_for_interval.get()
-                    && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN
-                {
+                // the text stood still) and a typing burst the change tick deferred
+                // until the text has been quiet for the debounce window.
+                let everything_expected_now = auto_enable_everything_for_interval.get()
+                    && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN;
+                if everything_sent_sequence != sequence && everything_expected_now {
                     everything_sent_sequence = sequence;
+                    providers_for_interval.borrow_mut().begin_everything();
                     super::paint_trace::note(
                         "request-everything",
                         &format!("query={next_query} late=true"),
                     );
                     everything_worker.request(sequence, normalize_everything_query(&next_query));
+                } else if !everything_expected_now {
+                    // Everything was switched off while a deferred generation
+                    // stood still: it is no longer owed, so the snapshot may
+                    // complete without an answer.
+                    let mut providers = providers_for_interval.borrow_mut();
+                    if providers.everything_deferred {
+                        providers.everything_deferred = false;
+                        providers.everything_ready = true;
+                    }
                 }
                 if next_query.trim().len() >= PLUGIN_MIN_QUERY_LEN {
                     plugin_worker.request(
@@ -963,15 +978,25 @@ pub(crate) fn register_interval(
         sequence = sequence.wrapping_add(1);
         sequence_for_interval.set(sequence);
         // Ask the file provider about the text the user just typed, in this same
-        // tick. Waiting for a settled tick first put 16-30 ms in front of
-        // Everything's own round trip, which is the whole of the window during
-        // which the panel can only show the previous prefix's rows.
+        // tick, unless the previous change is still fresh: a typing burst waits
+        // for the quiet tick so one word costs one index scan instead of one per
+        // letter. A change that follows a pause still asks right here - waiting
+        // for a settled tick first put 16-30 ms in front of Everything's own
+        // round trip, which is the whole of the window during which the panel
+        // can only show the previous prefix's rows.
         if auto_enable_everything_for_interval.get()
             && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN
         {
-            everything_sent_sequence = sequence;
-            super::paint_trace::note("request-everything", &format!("query={next_query}"));
-            everything_worker.request(sequence, normalize_everything_query(&next_query));
+            if typing_burst {
+                super::paint_trace::note(
+                    "request-everything-deferred",
+                    &format!("query={next_query}"),
+                );
+            } else {
+                everything_sent_sequence = sequence;
+                super::paint_trace::note("request-everything", &format!("query={next_query}"));
+                everything_worker.request(sequence, normalize_everything_query(&next_query));
+            }
         }
         // A typed path is answered by the filesystem itself, not only by the
         // indexer: a volume Everything does not cover still holds real folders. A
@@ -1007,6 +1032,9 @@ pub(crate) fn register_interval(
                 && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN;
             let mut providers = providers_for_interval.borrow_mut();
             providers.reset(sequence, built_in_results.clone(), everything_expected);
+            if everything_expected && typing_burst {
+                providers.defer_everything();
+            }
             if path_probe_requested {
                 providers.expect_path_probe(now_ms);
             }
@@ -1211,9 +1239,37 @@ pub(crate) fn slow_providers_due(
     sent_sequence != sequence && now_ms.saturating_sub(last_change_ms) >= debounce_ms
 }
 
+/// True when a query change follows the previous one inside the debounce
+/// window: the user is in a typing burst, so Everything is not asked on this
+/// tick and the settled tick will ask once when the text stands still. The
+/// first character typed into an empty field is never a burst, and a gap at or
+/// above the window is a pause that fires immediately as before.
+pub(crate) fn everything_request_deferred(
+    previous_query: &str,
+    gap_ms: u64,
+    debounce_ms: u64,
+) -> bool {
+    !previous_query.is_empty() && gap_ms < debounce_ms
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{slow_providers_due, PairFollow};
+    use super::{everything_request_deferred, slow_providers_due, PairFollow};
+
+    #[test]
+    fn everything_request_waits_out_a_typing_burst_and_fires_after_a_pause() {
+        // The first character into an empty field has no previous query to be a
+        // burst with.
+        assert!(!everything_request_deferred("", 0, 150));
+        // Changes inside the window are a burst: defer until quiet.
+        assert!(everything_request_deferred("c", 70, 150));
+        assert!(everything_request_deferred("chat", 149, 150));
+        // A gap at or above the window is a pause: ask immediately.
+        assert!(!everything_request_deferred("chat", 150, 150));
+        assert!(!everything_request_deferred("chat", 400, 150));
+        // Clock warp: same-millisecond changes still count as a burst.
+        assert!(everything_request_deferred("chat", 0, 150));
+    }
 
     #[test]
     fn slow_providers_wait_for_settled_generation_once() {
