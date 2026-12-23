@@ -538,6 +538,7 @@ mod tests {
             LaunchCount {
                 title: String::from("Steam"),
                 count: 3,
+                ..LaunchCount::default()
             },
         );
         let (usage, top) = stats_texts(&launches, 5);
@@ -549,6 +550,7 @@ mod tests {
         LaunchCount {
             title: String::from(title),
             count,
+            ..LaunchCount::default()
         }
     }
 

@@ -2,6 +2,7 @@
 
 pub mod flow;
 pub mod game_mode;
+pub mod paths;
 pub mod search;
 mod search_match;
 mod search_model;
@@ -17,6 +18,7 @@ pub use game_mode::{
     is_flow_excluded_class, matches_display_bounds, should_suppress_activation, WindowBounds,
     WindowClass,
 };
+pub use paths::{normalize_result_id, strip_verbatim_prefix};
 pub use search::{ResultKind, ResultSource, SearchResult};
 pub use search_match::{
     candidate_keys, is_application_path, matches_search_text, normalized_path_key, path_match_tier,
@@ -25,8 +27,9 @@ pub use search_match::{
 };
 pub use search_model::{history_results, SearchModel};
 pub use settings::{
-    HotkeyConfig, LaunchCount, MonitorPreference, PriorityEntry, Settings, DEFAULT_LAUNCHER_HEIGHT,
-    DEFAULT_LAUNCHER_WIDTH, MAX_LAUNCHER_HEIGHT, MAX_LAUNCHER_WIDTH, MAX_QUERY_HISTORY,
-    MIN_LAUNCHER_HEIGHT, MIN_LAUNCHER_WIDTH,
+    decayed_score, now_unix, FilePick, HotkeyConfig, LaunchCount, MonitorPreference, PriorityEntry,
+    Settings, DEFAULT_LAUNCHER_HEIGHT, DEFAULT_LAUNCHER_WIDTH, MAX_HISTORY_SELECTIONS,
+    MAX_LAUNCHER_HEIGHT, MAX_LAUNCHER_WIDTH, MAX_LAUNCH_COUNTS, MAX_QUERY_FILE_PICKS,
+    MAX_QUERY_HISTORY, MIN_LAUNCHER_HEIGHT, MIN_LAUNCHER_WIDTH,
 };
 pub use settings_store::SettingsLoadOutcome;
