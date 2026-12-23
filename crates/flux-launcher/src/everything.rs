@@ -17,7 +17,11 @@ use crate::applications::canonical_application_id;
 use windui::prelude::Sender;
 
 const MAX_RESULTS: u32 = 16;
-const QUERY_TIMEOUT: Duration = Duration::from_millis(350);
+// A date-sorted query is a full sort of every match, so a slow machine can take
+// longer than the old 350 ms bound on a broad prefix. While typing, the next
+// request supersedes a slow one inside Everything anyway; the bound only has to
+// stop a dead service from parking the worker forever.
+const QUERY_TIMEOUT: Duration = Duration::from_millis(1000);
 pub const WINGET_PACKAGE_ID: &str = "voidtools.Everything";
 
 fn startup_args() -> [&'static str; 1] {
@@ -347,7 +351,9 @@ fn query_everything(
     let list = match receiver.recv_timeout(QUERY_TIMEOUT) {
         Ok(list) => list,
         Err(_) => {
-            *client = None;
+            // Keep the client: the next request replaces the sender and cancels
+            // this query inside Everything (one query per window), so dropping
+            // the client here only paid a reconnect on the next keystroke.
             return EverythingResponse {
                 sequence: request.sequence,
                 query: request.query,

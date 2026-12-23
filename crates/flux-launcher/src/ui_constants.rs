@@ -79,6 +79,8 @@ pub(crate) const SEARCH_INTERVAL: Duration = Duration::from_millis(16);
 // wait: every generation fans out on the next tick; the commit guards still
 // suppress duplicate publishes. Applications always stay immediate.
 pub(crate) const SLOW_PROVIDER_DEBOUNCE_MS: u64 = 0;
-pub(crate) const EVERYTHING_MIN_QUERY_LEN: usize = 1;
+// One letter matches a large share of the index, and Everything's date sort is a
+// full sort of every match, so single-character prefixes are not sent at all.
+pub(crate) const EVERYTHING_MIN_QUERY_LEN: usize = 2;
 pub(crate) const PLUGIN_MIN_QUERY_LEN: usize = 2;
 pub(crate) const MAX_VISIBLE_RESULTS: usize = 16;
