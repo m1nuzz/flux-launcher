@@ -1066,6 +1066,9 @@ mod tests {
         harness.results.set(vec![row.clone()]);
         harness.selected_id.set(row.id.clone());
         harness.action_mode.set(true);
+        // The clipboard write itself is inert while tests run (see
+        // clipboard_test_mode); the action still reports executed == true,
+        // which is what drives the launch gate.
         harness.action_items.set(vec![action(ActionKind::CopyFile)]);
 
         assert!(press(&mut harness.handler, Key::Enter));

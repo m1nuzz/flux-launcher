@@ -177,7 +177,9 @@ pub fn execute_async(action: PluginAction) {
                 let _ = crate::launch::open_path(&path);
             }
             PluginAction::CopyText(text) => {
-                windui::platform::Clipboard.set_text(&text);
+                if !crate::result_actions::clipboard_test_mode() {
+                    windui::platform::Clipboard.set_text(&text);
+                }
             }
         })
         .expect("failed to create Flow plugin action thread");

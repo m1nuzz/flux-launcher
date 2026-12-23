@@ -179,10 +179,21 @@ pub(crate) fn quoted_result_path(result: &SearchResult) -> Option<String> {
 }
 
 #[cfg(windows)]
+/// Copy actions write the real clipboard. Under `cfg(test)` the headless
+/// handler tests only need `executed == true`, so every clipboard write is
+/// inert and a unit test run can never clobber the user's clipboard — the
+/// same contract as the inert async settings save while tests run.
+pub(crate) fn clipboard_test_mode() -> bool {
+    cfg!(test)
+}
+
 pub(crate) fn copy_result_file(result: &SearchResult) -> bool {
     let Some(path) = result.target.as_deref() else {
         return false;
     };
+    if clipboard_test_mode() {
+        return true;
+    }
     let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
     let header = std::mem::size_of::<DROPFILES>();
     let bytes = header + path.len() * 2 + 2;
@@ -225,6 +236,9 @@ pub(crate) fn copy_result_path(result: &SearchResult) -> bool {
     let Some(path) = quoted_result_path(result) else {
         return false;
     };
+    if clipboard_test_mode() {
+        return true;
+    }
     windui::platform::Clipboard.set_text(&path);
     true
 }
@@ -255,6 +269,9 @@ pub(crate) fn execute_result_action(result: &SearchResult, action: &ActionKind) 
         ActionKind::CopyFile => copy_result_file(result),
         ActionKind::CopyFolderPath => copy_result_path(result),
         ActionKind::CopyName => {
+            if clipboard_test_mode() {
+                return true;
+            }
             windui::platform::Clipboard.set_text(&result.title);
             true
         }
