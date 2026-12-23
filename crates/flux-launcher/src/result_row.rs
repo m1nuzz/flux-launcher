@@ -13,7 +13,7 @@ use windui::style::Style;
 
 use super::applications::resolve_bare_executable_path;
 use super::launcher_icons::bundled_icon_rgba;
-use super::plugins::{execute_async, PluginAction};
+use super::plugins::{execute_async, plugin_action_opens, PluginAction};
 use super::provider_snapshot::ProviderResults;
 use super::result_actions::{actions_for_result, arm_recycle_confirmation, ActionItem};
 use super::result_widgets::{ResultIconView, ResultRowAnchor};
@@ -253,13 +253,22 @@ pub(crate) fn result_row(
                 history_mode.get(),
                 baseline.as_ref(),
             );
-            record_launch(
-                &settings,
-                &id,
-                &title,
-                result_launch_target(&result_for_actions),
-                stats_top,
-            );
+            // Only a click that really opens or runs something counts as a
+            // launch; copying text or a dead row must not feed ranking.
+            if target.is_some()
+                || plugin_actions
+                    .borrow()
+                    .get(&id)
+                    .is_some_and(plugin_action_opens)
+            {
+                record_launch(
+                    &settings,
+                    &id,
+                    &title,
+                    result_launch_target(&result_for_actions),
+                    stats_top,
+                );
+            }
             if let Some(target) = target.as_deref() {
                 launch::open_path_async(target);
                 ctx.hide_window();

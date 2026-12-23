@@ -18,7 +18,7 @@ use windui::core::ClipboardProvider;
 use windui::signal::Signal;
 
 use super::launch;
-use super::plugins::{execute_async, PluginAction};
+use super::plugins::{execute_async, plugin_action_opens, PluginAction};
 
 /// Arms a Recycle Bin empty confirmation. Returns true only on the false->true edge:
 /// a second Enter or click while a confirmation is already in flight is a no-op, so
@@ -49,6 +49,22 @@ pub(crate) struct ActionItem {
     pub(crate) id: String,
     pub(crate) label: String,
     pub(crate) kind: ActionKind,
+}
+
+/// Whether executing this action actually opens or runs the result, so it
+/// deserves a launch count. Copy actions and priority assignment must stay
+/// out, or repeated copying would silently inflate usage ranking. Plugin
+/// opens (web results, plugin paths, flow invocations) count the same way
+/// plain Enter on the row does; plugin text copies do not.
+pub(crate) fn action_opens_result(kind: &ActionKind) -> bool {
+    match kind {
+        ActionKind::Open | ActionKind::RunAsAdmin | ActionKind::OpenLocation => true,
+        ActionKind::RunPlugin(action) => plugin_action_opens(action),
+        ActionKind::CopyFile
+        | ActionKind::CopyFolderPath
+        | ActionKind::CopyName
+        | ActionKind::SetPriority => false,
+    }
 }
 
 fn plugin_action_label(action: &PluginAction) -> &'static str {
@@ -363,5 +379,33 @@ mod tests {
                 .iter()
                 .any(|action| matches!(action.kind, ActionKind::SetPriority))
         );
+    }
+
+    #[test]
+    fn copy_actions_do_not_reach_launch_counts() {
+        let opens = [
+            ActionKind::Open,
+            ActionKind::RunAsAdmin,
+            ActionKind::OpenLocation,
+            ActionKind::RunPlugin(PluginAction::OpenUrl(String::from("https://example.com"))),
+            ActionKind::RunPlugin(PluginAction::OpenPath(String::from(r"C:\Tool\tool.exe"))),
+        ];
+        for kind in &opens {
+            assert!(action_opens_result(kind), "{kind:?} must count as a launch");
+        }
+
+        let copies = [
+            ActionKind::CopyFile,
+            ActionKind::CopyFolderPath,
+            ActionKind::CopyName,
+            ActionKind::SetPriority,
+            ActionKind::RunPlugin(PluginAction::CopyText(String::from("2"))),
+        ];
+        for kind in &copies {
+            assert!(
+                !action_opens_result(kind),
+                "{kind:?} must not count as a launch"
+            );
+        }
     }
 }

@@ -18,13 +18,13 @@ use super::input_keys::{
     shift_key_is_down,
 };
 use super::launch;
-use super::plugins::PluginAction;
+use super::plugins::{plugin_action_opens, PluginAction};
 use super::provider_snapshot::{
     refresh_merged_results, reset_selection_after_edit, settle_results_for_query, ProviderResults,
 };
 use super::result_actions::{
-    actions_for_result, arm_recycle_confirmation, copy_result_file, copy_result_path,
-    execute_result_action, selected_result, ActionItem, ActionKind,
+    action_opens_result, actions_for_result, arm_recycle_confirmation, copy_result_file,
+    copy_result_path, execute_result_action, selected_result, ActionItem, ActionKind,
 };
 use super::theme_text::{
     history_cursor_step, list_cursor_step, recall_history_row, refresh_inline_completion,
@@ -636,8 +636,10 @@ pub(crate) fn register_key_handlers(
                                 execute_result_action(&result, &action.kind)
                             };
                             if executed {
-                                // Priority assignment opens nothing; every other
-                                // executed action runs its result.
+                                // Priority assignment opens nothing. Only actions
+                                // that really open or run the result feed usage
+                                // ranking, so copying a name or path never
+                                // inflates frecency.
                                 if matches!(action.kind, ActionKind::Open | ActionKind::RunAsAdmin)
                                 {
                                     let baseline =
@@ -650,7 +652,7 @@ pub(crate) fn register_key_handlers(
                                         baseline.as_ref(),
                                     );
                                 }
-                                if !matches!(action.kind, ActionKind::SetPriority) {
+                                if action_opens_result(&action.kind) {
                                     record_launch(
                                         &settings_for_history_for_keys,
                                         &result.id,
@@ -850,13 +852,16 @@ pub(crate) fn register_key_handlers(
                     } else if let Some(action) =
                         plugin_actions_for_keys.borrow().get(&result.id).cloned()
                     {
-                        record_launch(
-                            &settings_for_history_for_keys,
-                            &result.id,
-                            &result.title,
-                            result_launch_target(&result),
-                            stats_top_for_keys,
-                        );
+                        // Copying a calculator answer is not a launch.
+                        if plugin_action_opens(&action) {
+                            record_launch(
+                                &settings_for_history_for_keys,
+                                &result.id,
+                                &result.title,
+                                result_launch_target(&result),
+                                stats_top_for_keys,
+                            );
+                        }
                         plugins::execute_async(action);
                         window_op_for_keys.hide_window();
                     }
