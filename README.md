@@ -103,17 +103,17 @@ The trace contains only message names, HWND/thread relationships, active HKL ide
 
 Search results remain bounded to 16 items per provider. Applications are deduplicated and ranked before ordinary Everything files. Query history is persisted atomically, deduplicated case-insensitively, and capped at 32 entries.
 
-### Usage-based ranking
+### Usage-based ranking (opt-in)
 
-Flux learns from what you open and ranks results accordingly, all stored locally:
+Flux can learn from what you open and rank results accordingly, all stored locally. Ranking is **off by default** — enable the switches you want in `Settings > General > Behavior`:
 
-- Selected results are remembered per query and injected near the top on the next search. Opening the newest file for a query clears that memory, so fresh results keep their date order.
-- Pinned results (`Set as priority` in the action menu) always rank above everything else, including usage ranking. Pins work for applications, files, and folders.
-- Every opened application and file increments a locally stored usage counter that slowly decays over time, so results you stop using fade out naturally. `Top opened` in `Settings > Stats` shows the most used entries.
-- The optional `Rank frequently opened files higher` setting in `Settings > General > Behavior` also lets frequently opened plain files rise above newer files. It is disabled by default so recent Everything results keep their date order.
-- Recent searches are shown in `Settings > Stats`. **Clear history** there forgets all remembered queries, selections, picks, and usage ranking in one step.
+- `Rank frequently opened apps higher`: ranks application results (including `.cmd`, `.bat` and `.url` shortcuts surfaced as applications) by match quality and launch history instead of match quality alone.
+- `Rank frequently opened files higher`: lets frequently opened plain files and folders rise above newer files, which otherwise stay in Everything's modified-date order.
+- `Remember the result picked for each query`: lifts the exact result you chose last time when you type the same query again, even when its match is weaker or its usage score is lower. By contract the order is **choice > match > frequency**, and opening the newest file for a query clears that memory so fresh results keep their date order.
 
-Memory limits: 32 committed queries, 256 remembered selections and file picks, and 1024 ranked launch counts.
+Pinned results (`Set as priority` in the action menu) always rank above everything else, including usage and pick ranking. Pins work for applications, files, and folders.
+
+Every opened application and file still increments a locally stored usage counter that slowly decays over time (half-life 14 days), and per-query selections and picks are still recorded — **even while all ranking switches are off**, so enabling a switch later takes effect immediately. `Top opened` in `Settings > Stats` always reflects these counters. Memory limits keep this bounded: 32 committed queries, 256 remembered selections and file picks, and 1024 ranked launch counts (LRU eviction). **Clear history** in `Settings > Stats` forgets all remembered queries, selections, picks, and usage ranking in one step.
 
 ## Performance
 
