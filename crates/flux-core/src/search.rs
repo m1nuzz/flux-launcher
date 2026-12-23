@@ -66,6 +66,7 @@ pub struct RankingContext<'a> {
 }
 
 impl<'a> RankingContext<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         priorities: &'a [String],
         launch_counts: &'a HashMap<String, LaunchCount>,
