@@ -251,7 +251,10 @@ impl ProviderResults {
             for entry in &settings.priority_entries {
                 excluded_file_ids.insert(entry.id.clone());
             }
-            if !prioritize_files {
+            // Keep the remembered pick out of the date-order preserve list
+            // whenever pick memory can boost it; otherwise date order would
+            // overwrite the boost.
+            if context.remember_query_picks {
                 if let Some(pick) = settings.file_pick_for(query) {
                     excluded_file_ids.insert(pick.id.clone());
                 }
@@ -324,15 +327,17 @@ fn collect_history_files(
             push(&entry.target);
         }
     }
-    if !settings.prioritize_frequent_files {
+    if settings.remember_query_picks {
         if let Some(pick) = settings.file_pick_for(query) {
             push(&pick.target);
         }
     }
-    if let Some(id) = settings.history_selection_for(query) {
-        if let Some(path) = id.strip_prefix("file:") {
-            if is_application_path(path) {
-                push(path);
+    if settings.remember_query_picks {
+        if let Some(id) = settings.history_selection_for(query) {
+            if let Some(path) = id.strip_prefix("file:") {
+                if is_application_path(path) {
+                    push(path);
+                }
             }
         }
     }
@@ -343,7 +348,10 @@ fn collect_history_files(
         let Some(target) = entry.target.as_deref() else {
             continue;
         };
-        if is_application_path(target) || settings.prioritize_frequent_files {
+        let is_app_path = is_application_path(target);
+        if (is_app_path && settings.prioritize_frequent_apps)
+            || (!is_app_path && settings.prioritize_frequent_files)
+        {
             push(target);
         }
     }
@@ -1738,6 +1746,7 @@ mod tests {
     #[test]
     fn frequent_old_cmd_is_injected_above_newer_everything_rows() {
         let mut settings = Settings::default();
+        settings.prioritize_frequent_apps = true;
         let now = now_unix();
         for _ in 0..4 {
             settings.record_launch_at(
@@ -1921,6 +1930,135 @@ mod tests {
                 new_exact.id.as_str(),
                 old_used.id.as_str()
             ]
+        );
+    }
+
+    #[test]
+    fn remembered_cmd_is_injected_with_picks_on_while_frequent_cmd_needs_apps_switch() {
+        // Toggle 1 OFF + toggle 3 ON: the remembered .cmd is injected and
+        // boosted, the frequently used .cmd is not injected at all.
+        let remembered = SearchResult::from_existing_path(r"C:\Scripts\remembered.cmd");
+        let frequent = SearchResult::from_existing_path(r"C:\Scripts\frequent.cmd");
+        let newer = vec![
+            everything_file(r"C:\New\script-a.txt"),
+            everything_file(r"C:\New\script-b.txt"),
+        ];
+        let mut settings = Settings::default();
+        settings.remember_query_picks = true;
+        settings.remember_file_pick(
+            "script",
+            &remembered.id,
+            r"C:\Scripts\remembered.cmd",
+            now_unix(),
+        );
+        let now = now_unix();
+        for _ in 0..4 {
+            settings.record_launch_at(
+                r"file:C:\Scripts\frequent.cmd",
+                "frequent",
+                Some(r"C:\Scripts\frequent.cmd"),
+                now,
+            );
+        }
+        let providers = providers_with_history(
+            settings,
+            &[r"C:\Scripts\remembered.cmd", r"C:\Scripts\frequent.cmd"],
+            newer.clone(),
+        );
+
+        let merged = providers.merged("script", &[]);
+        assert_eq!(merged[0].id, remembered.id);
+        assert!(merged.iter().any(|row| row.id == remembered.id));
+        assert!(
+            !merged.iter().any(|row| row.id == frequent.id),
+            "frequent .cmd must not be injected while the apps switch is off"
+        );
+
+        // Toggle 1 ON (picks still on): the frequent .cmd joins candidates
+        // and its usage boost applies.
+        let mut settings = Settings::default();
+        settings.remember_query_picks = true;
+        settings.prioritize_frequent_apps = true;
+        settings.remember_file_pick(
+            "script",
+            &remembered.id,
+            r"C:\Scripts\remembered.cmd",
+            now_unix(),
+        );
+        for _ in 0..4 {
+            settings.record_launch_at(
+                r"file:C:\Scripts\frequent.cmd",
+                "frequent",
+                Some(r"C:\Scripts\frequent.cmd"),
+                now,
+            );
+        }
+        let providers = providers_with_history(
+            settings,
+            &[r"C:\Scripts\remembered.cmd", r"C:\Scripts\frequent.cmd"],
+            newer,
+        );
+        let merged = providers.merged("script", &[]);
+        assert!(merged.iter().any(|row| row.id == frequent.id));
+    }
+
+    #[test]
+    fn all_off_ranking_ignores_populated_usage_selections_and_picks() {
+        // Dormancy contract: with every switch off, populated usage state
+        // produces exactly the same order and candidates as empty state.
+        let new_prefix = everything_file(r"C:\New\report-z.txt");
+        let new_exact = everything_file(r"C:\New\report");
+        let old_used = everything_file(r"C:\Old\report-old.txt");
+        let old_app = SearchResult::from_existing_path(r"C:\Scripts\report.cmd");
+
+        let mut populated = Settings::default();
+        populated.launch_counts.insert(
+            old_used.id.clone(),
+            flux_core::LaunchCount {
+                title: String::from("report-old.txt"),
+                count: 12,
+                target: Some(r"C:\Old\report-old.txt".to_owned()),
+                last_used_unix: now_unix(),
+                frecency_score: 50_000,
+            },
+        );
+        populated.launch_counts.insert(
+            old_app.id.clone(),
+            flux_core::LaunchCount {
+                title: String::from("report.cmd"),
+                count: 9,
+                target: Some(r"C:\Scripts\report.cmd".to_owned()),
+                last_used_unix: now_unix(),
+                frecency_score: 40_000,
+            },
+        );
+        populated
+            .history_selections
+            .insert(String::from("report"), old_used.id.clone());
+        populated.remember_file_pick("report", &old_used.id, r"C:\Old\report-old.txt", now_unix());
+        assert!(!populated.prioritize_frequent_files);
+        assert!(!populated.prioritize_frequent_apps);
+        assert!(!populated.remember_query_picks);
+
+        // The app-path .cmd is not part of the Everything rows: it can only
+        // enter through the gated injection, so its presence would mean the
+        // apps switch leaked.
+        let history_paths = [r"C:\Old\report-old.txt", r"C:\Scripts\report.cmd"];
+        let newer = vec![new_prefix.clone(), new_exact.clone(), old_used.clone()];
+        let populated_providers = providers_with_history(populated, &history_paths, newer.clone());
+        let empty_providers = providers_with_history(Settings::default(), &[], newer);
+
+        let with_data = populated_providers.merged("report", &[]);
+        let without_data = empty_providers.merged("report", &[]);
+        assert_eq!(
+            ids(&with_data),
+            ids(&without_data),
+            "usage state must not change anything while every switch is off"
+        );
+        assert_eq!(with_data[0].id, new_prefix.id, "date order untouched");
+        assert!(
+            !with_data.iter().any(|row| row.id == old_app.id),
+            "frequent app-path injection stays off"
         );
     }
 
