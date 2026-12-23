@@ -874,3 +874,264 @@ pub(crate) fn register_key_handlers(
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flux_core::{ResultKind, ResultSource};
+    use windui::event::Hotkey;
+    use windui::signal::signal;
+
+    /// A registered key handler plus the signals a test needs to arrange the
+    /// launcher state before pressing keys. Everything runs headless: the
+    /// handler closure only touches op queues, never a native window.
+    struct HandlerHarness {
+        handler: Box<dyn FnMut(KeyEvent) -> bool>,
+        settings: Arc<RwLock<Settings>>,
+        query: Signal<String>,
+        results: Signal<Vec<SearchResult>>,
+        selected_id: Signal<String>,
+        action_mode: Signal<bool>,
+        action_items: Signal<Vec<ActionItem>>,
+        priorities: Signal<Vec<PriorityEntry>>,
+        providers: Rc<RefCell<ProviderResults>>,
+        plugin_actions: Rc<RefCell<HashMap<String, PluginAction>>>,
+        stats_top: Signal<String>,
+    }
+
+    fn press(handler: &mut Box<dyn FnMut(KeyEvent) -> bool>, key: Key) -> bool {
+        handler(KeyEvent {
+            key,
+            pressed: true,
+            shift: false,
+            ctrl: false,
+        })
+    }
+
+    fn application_row(id: &str, title: &str, target: &str) -> SearchResult {
+        SearchResult {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            subtitle: String::from("Application"),
+            kind: ResultKind::Application,
+            source: ResultSource::ApplicationCatalog,
+            target: Some(target.to_owned()),
+        }
+    }
+
+    fn harness() -> HandlerHarness {
+        let mut app = App::new("flux-key-handler-test", 420, 420);
+        let activation_handle = app.hotkey_handle(Hotkey::new(Key::Char('F')).ctrl().alt(), |_| {});
+        let game_mode_handle = app.hotkey_handle(Hotkey::new(Key::Char('G')).ctrl().alt(), |_| {});
+        let window_op = app.window_op_handle();
+        let cursor_visibility = app.cursor_visibility_handle();
+        let window_size = app.window_size_handle();
+
+        let activation_recording = signal(false);
+        let activation_display = signal(String::new());
+        let activation_key = signal(String::new());
+        let activation_ctrl = signal(false);
+        let activation_alt = signal(false);
+        let activation_shift = signal(false);
+        let activation_meta = signal(false);
+        let game_mode_recording = signal(false);
+        let game_mode_display = signal(String::new());
+        let game_mode_key = signal(String::new());
+        let game_mode_ctrl = signal(false);
+        let game_mode_alt = signal(false);
+        let game_mode_shift = signal(false);
+        let game_mode_meta = signal(false);
+        let query = signal(String::new());
+        let query_caret_position = signal(0_usize);
+        let results = signal(Vec::<SearchResult>::new());
+        let selected_id = signal(String::new());
+        let selected_index = signal(0_usize);
+        let scroll_request = signal(false);
+        let selection_touched = signal(false);
+        let action_mode = signal(false);
+        let action_index = signal(0_usize);
+        let action_items = signal(Vec::<ActionItem>::new());
+        let action_scroll_pending = signal(false);
+        let recycle_bin_confirmation = signal(false);
+        let plugin_actions: Rc<RefCell<HashMap<String, PluginAction>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let inline_completion = signal(String::new());
+        let settings_visible = signal(false);
+        let query_history = Rc::new(RefCell::new(Vec::<String>::new()));
+        let stats_usage = signal(String::new());
+        let stats_top = signal(String::new());
+        let history_mode = signal(false);
+        let history_cursor = signal(None::<usize>);
+        let viewport_reset = signal(0_u64);
+        let shared_settings = Arc::new(RwLock::new(Settings::default()));
+        let priorities = signal(Vec::<PriorityEntry>::new());
+        let providers = Rc::new(RefCell::new(ProviderResults::default()));
+        let show_results = signal(true);
+        let launcher_width = signal(420_u16);
+        let launcher_height = signal(420_u16);
+        let recent_searches = signal(String::new());
+
+        let mut app = register_key_handlers(
+            app,
+            activation_recording,
+            activation_display,
+            activation_key,
+            activation_ctrl,
+            activation_alt,
+            activation_shift,
+            activation_meta,
+            activation_handle,
+            game_mode_recording,
+            game_mode_display,
+            game_mode_key,
+            game_mode_ctrl,
+            game_mode_alt,
+            game_mode_shift,
+            game_mode_meta,
+            game_mode_handle,
+            query,
+            query_caret_position,
+            results,
+            selected_id,
+            selected_index,
+            scroll_request,
+            selection_touched,
+            action_mode,
+            action_index,
+            action_items,
+            action_scroll_pending,
+            recycle_bin_confirmation,
+            Rc::clone(&plugin_actions),
+            inline_completion,
+            settings_visible,
+            query_history,
+            stats_usage,
+            stats_top,
+            history_mode,
+            history_cursor,
+            viewport_reset,
+            Arc::clone(&shared_settings),
+            priorities,
+            Rc::clone(&providers),
+            window_op,
+            cursor_visibility,
+            window_size,
+            show_results,
+            launcher_width,
+            launcher_height,
+            recent_searches,
+        );
+
+        HandlerHarness {
+            handler: app
+                .take_key_handler_for_test()
+                .expect("key handler must be registered"),
+            settings: shared_settings,
+            query,
+            results,
+            selected_id,
+            action_mode,
+            action_items,
+            priorities,
+            providers,
+            plugin_actions,
+            stats_top,
+        }
+    }
+
+    fn action(kind: ActionKind) -> ActionItem {
+        ActionItem {
+            id: String::from("row:action"),
+            label: String::from("label"),
+            kind,
+        }
+    }
+
+    /// Aligns the provider snapshot with the visible rows so the Enter path
+    /// acts on them instead of settling a fresh (empty) generation.
+    fn publish_query(harness: &HandlerHarness, query: &str) {
+        harness.query.set(query.to_owned());
+        harness.providers.borrow_mut().published_query = query.to_owned();
+    }
+
+    #[test]
+    fn action_bar_copy_file_enter_never_reaches_launch_counts() {
+        let mut harness = harness();
+        let row = application_row(
+            "application:target:c:\\windows\\notepad.exe",
+            "Notepad",
+            r"C:\Windows\notepad.exe",
+        );
+        publish_query(&harness, "notepad");
+        harness.results.set(vec![row.clone()]);
+        harness.selected_id.set(row.id.clone());
+        harness.action_mode.set(true);
+        harness.action_items.set(vec![action(ActionKind::CopyFile)]);
+
+        assert!(press(&mut harness.handler, Key::Enter));
+
+        let settings = harness.settings.read().unwrap();
+        assert!(
+            settings.launch_counts.is_empty(),
+            "a copy action must not rank the row"
+        );
+        assert_eq!(harness.stats_top.get(), "No data yet.");
+    }
+
+    #[test]
+    fn calculator_enter_never_reaches_launch_counts() {
+        let mut harness = harness();
+        let row = SearchResult {
+            id: String::from("builtin:calculator"),
+            title: String::from("= 2"),
+            subtitle: String::from("Calculator • 1 + 1"),
+            kind: ResultKind::Placeholder,
+            source: ResultSource::Plugin,
+            target: None,
+        };
+        publish_query(&harness, "1+1");
+        harness.results.set(vec![row.clone()]);
+        harness.selected_id.set(row.id.clone());
+        harness
+            .plugin_actions
+            .borrow_mut()
+            .insert(row.id.clone(), PluginAction::CopyText(String::from("2")));
+
+        assert!(press(&mut harness.handler, Key::Enter));
+
+        let settings = harness.settings.read().unwrap();
+        assert!(
+            settings.launch_counts.is_empty(),
+            "copying a calculator answer must not rank the row"
+        );
+        assert_eq!(harness.stats_top.get(), "No data yet.");
+    }
+
+    #[test]
+    fn set_priority_enter_never_reaches_launch_counts() {
+        let mut harness = harness();
+        let row = application_row(
+            "application:target:c:\\windows\\notepad.exe",
+            "Notepad",
+            r"C:\Windows\notepad.exe",
+        );
+        publish_query(&harness, "notepad");
+        harness.results.set(vec![row.clone()]);
+        harness.selected_id.set(row.id.clone());
+        harness.action_mode.set(true);
+        harness
+            .action_items
+            .set(vec![action(ActionKind::SetPriority)]);
+
+        assert!(press(&mut harness.handler, Key::Enter));
+
+        let settings = harness.settings.read().unwrap();
+        assert!(
+            settings.launch_counts.is_empty(),
+            "priority assignment must not rank the row"
+        );
+        assert_eq!(harness.stats_top.get(), "No data yet.");
+        assert_eq!(harness.priorities.get().len(), 1);
+        assert_eq!(settings.priority_entries.len(), 1);
+    }
+}

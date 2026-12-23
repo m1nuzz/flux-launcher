@@ -917,6 +917,16 @@ impl App {
         self.key_handler = Some(Box::new(f));
         self
     }
+
+    /// Test-only: take the registered app-level key handler so host crates can
+    /// drive real key routing headless. The native run loop never starts in a
+    /// unit test, so restoring the handler afterwards is unnecessary.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn take_key_handler_for_test(&mut self) -> Option<Box<dyn FnMut(KeyEvent) -> bool>> {
+        self.key_handler.take()
+    }
+
     /// Run a callback immediately before the native window is shown and activated.
     pub fn on_window_show(mut self, f: impl FnMut() + 'static) -> Self {
         self.show_handler = Some(Box::new(f));

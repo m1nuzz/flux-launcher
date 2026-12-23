@@ -176,6 +176,12 @@ pub(crate) fn format_update_progress(
 }
 
 pub(crate) fn save_settings_async(settings: &Arc<RwLock<Settings>>) {
+    // Headless handler tests drive the real key closure, and a unit test
+    // process must never write the user's real settings.json. Async saves
+    // are inert while tests run; the runtime build is unaffected.
+    if cfg!(test) {
+        return;
+    }
     let settings = Arc::clone(settings);
     let _ = std::thread::Builder::new()
         .name(String::from("flux-settings-save"))

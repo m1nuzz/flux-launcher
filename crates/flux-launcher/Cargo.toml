@@ -42,3 +42,11 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
+
+[dev-dependencies]
+# Enables windui's headless key-routing hook (take_key_handler_for_test) for
+# unit tests only; normal builds keep the plain dependency above.
+windui = { path = "../../vendor/windui", default-features = false, features = [
+    "d2d",
+    "test-util",
+] }
