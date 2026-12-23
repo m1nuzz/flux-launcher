@@ -8,7 +8,9 @@ use windui::app::{App, CursorVisibilityHandle, HotkeyHandle, WindowOpHandle, Win
 use windui::event::{Key, KeyEvent};
 use windui::signal::Signal;
 
-use super::history_priorities::{record_launch, record_query_history, set_result_priority};
+use super::history_priorities::{
+    record_launch, record_query_history, result_launch_target, set_result_priority,
+};
 use super::hotkeys;
 use super::input_keys::{
     acts_on_the_selected_row, alt_key_is_down, is_history_key, is_run_as_admin_key,
@@ -530,6 +532,7 @@ pub(crate) fn register_key_handlers(
                         &settings_for_history_for_keys,
                         &result.id,
                         &result.title,
+                        result_launch_target(&result),
                         stats_top_for_keys,
                     );
                     let _ = launch::open_file_location(target);
@@ -634,6 +637,7 @@ pub(crate) fn register_key_handlers(
                                         &settings_for_history_for_keys,
                                         &result.id,
                                         &result.title,
+                                        result_launch_target(&result),
                                         stats_top_for_keys,
                                     );
                                 }
@@ -672,6 +676,7 @@ pub(crate) fn register_key_handlers(
                             &settings_for_history_for_keys,
                             &result.id,
                             &result.title,
+                            result_launch_target(&result),
                             stats_top_for_keys,
                         );
                         window_op_for_keys.hide_window();
@@ -791,6 +796,7 @@ pub(crate) fn register_key_handlers(
                             &settings_for_history_for_keys,
                             &result.id,
                             &result.title,
+                            result_launch_target(&result),
                             stats_top_for_keys,
                         );
                         launch::open_recycle_bin_async();
@@ -800,6 +806,7 @@ pub(crate) fn register_key_handlers(
                             &settings_for_history_for_keys,
                             &result.id,
                             &result.title,
+                            result_launch_target(&result),
                             stats_top_for_keys,
                         );
                         launch::open_path_async(target);
@@ -811,6 +818,7 @@ pub(crate) fn register_key_handlers(
                             &settings_for_history_for_keys,
                             &result.id,
                             &result.title,
+                            result_launch_target(&result),
                             stats_top_for_keys,
                         );
                         plugins::execute_async(action);

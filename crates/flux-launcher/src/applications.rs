@@ -1,10 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
 
-use flux_core::{candidate_keys, rank_results, CandidateKeys, PreparedQuery, SearchResult};
+use flux_core::{
+    candidate_keys, now_unix, rank_results_with_context, CandidateKeys, PreparedQuery,
+    RankingContext, SearchResult, Settings,
+};
 use windui::prelude::Sender;
 
 pub(crate) use super::app_identity::{
@@ -80,7 +83,11 @@ pub struct ApplicationWorker {
 }
 
 impl ApplicationWorker {
-    pub fn spawn(output: Sender<ApplicationResponse>, preferred_ids: Vec<String>) -> Self {
+    pub fn spawn(
+        output: Sender<ApplicationResponse>,
+        preferred_ids: Vec<String>,
+        settings: Arc<RwLock<Settings>>,
+    ) -> Self {
         let latest = Arc::new(Mutex::new(None::<ApplicationRequest>));
         let latest_for_worker = Arc::clone(&latest);
         let (wake, receiver) = mpsc::sync_channel::<()>(1);
@@ -102,7 +109,31 @@ impl ApplicationWorker {
                     else {
                         continue;
                     };
-                    let results = catalog.search(&request.query);
+                    let results = if let Ok(guard) = settings.read() {
+                        let priorities = guard
+                            .priority_entries
+                            .iter()
+                            .flat_map(|entry| {
+                                let mut ids = vec![entry.id.clone()];
+                                if let Some(canonical_id) = canonical_application_id(&entry.target)
+                                {
+                                    ids.push(canonical_id);
+                                }
+                                ids
+                            })
+                            .collect::<Vec<_>>();
+                        let context = RankingContext {
+                            priorities: &priorities,
+                            launch_counts: Some(&guard.launch_counts),
+                            history_selections: Some(&guard.history_selections),
+                            file_picks: Some(&guard.query_file_picks),
+                            prioritize_frequent_files: guard.prioritize_frequent_files,
+                            now_unix: now_unix(),
+                        };
+                        catalog.search_with_context(&request.query, &context)
+                    } else {
+                        catalog.search(&request.query)
+                    };
                     let status = format!("{} application result(s)", results.len());
                     let _ = output.send(ApplicationResponse {
                         sequence: request.sequence,
@@ -187,6 +218,11 @@ impl ApplicationCatalog {
     }
 
     fn search(&self, query: &str) -> Vec<SearchResult> {
+        let context = RankingContext::without_history();
+        self.search_with_context(query, &context)
+    }
+
+    fn search_with_context(&self, query: &str, context: &RankingContext<'_>) -> Vec<SearchResult> {
         // The query is prepared once and every entry's two matcher forms were built when
         // the catalog was loaded, so a keystroke is 878 substring tests and nothing else:
         // 878 entries used to re-derive the query's forms and each entry's own on every
@@ -201,7 +237,7 @@ impl ApplicationCatalog {
                 results.push(entry.result.clone());
             }
         }
-        rank_results(query, &mut results);
+        rank_results_with_context(query, &mut results, context);
         results.truncate(MAX_APPLICATION_RESULTS);
         trace_application_probe(query, &results);
         results
@@ -395,5 +431,49 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results.iter().any(|result| result.title == "Perplexity"));
         assert!(results.iter().any(|result| result.title == "Grok"));
+    }
+
+    #[test]
+    fn used_application_outside_the_old_top_sixteen_is_ranked_before_truncation() {
+        let entries = (0..20)
+            .map(|index| SearchResult {
+                id: format!(r"application:target:c:\apps\tool-{index:02}.exe"),
+                title: format!("tool-{index:02}"),
+                subtitle: String::from("Application • Start Menu"),
+                kind: ResultKind::Application,
+                source: ResultSource::ApplicationCatalog,
+                target: Some(format!(r"C:\Apps\tool-{index:02}.exe")),
+            })
+            .collect::<Vec<_>>();
+        let catalog = ApplicationCatalog::from_results(entries);
+        let baseline = catalog.search("tool");
+        assert_eq!(baseline.len(), MAX_APPLICATION_RESULTS);
+        assert!(!baseline.iter().any(|row| row.title == "tool-19"));
+
+        let now = now_unix();
+        let launch_counts = HashMap::from([(
+            String::from(r"application:target:c:\apps\tool-19.exe"),
+            flux_core::LaunchCount {
+                title: String::from("tool-19"),
+                count: 20,
+                target: Some(String::from(r"C:\Apps\tool-19.exe")),
+                last_used_unix: now,
+                frecency_score: 20_000,
+            },
+        )]);
+        let selections = HashMap::new();
+        let picks = HashMap::new();
+        let priorities = Vec::new();
+        let context = RankingContext {
+            priorities: &priorities,
+            launch_counts: Some(&launch_counts),
+            history_selections: Some(&selections),
+            file_picks: Some(&picks),
+            prioritize_frequent_files: false,
+            now_unix: now,
+        };
+        let ranked = catalog.search_with_context("tool", &context);
+        assert_eq!(ranked.len(), MAX_APPLICATION_RESULTS);
+        assert_eq!(ranked[0].title, "tool-19");
     }
 }

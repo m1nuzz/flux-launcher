@@ -20,8 +20,8 @@ use super::ui_constants::{
     LAUNCHER_FONT_FAMILY, RESULT_ROW_HEIGHT, SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH,
 };
 use super::{
-    launch, record_launch, record_query_history, request_shell_icon, title_match_doc,
-    trace_result_icon_probe,
+    launch, record_launch, record_query_history, request_shell_icon, result_launch_target,
+    title_match_doc, trace_result_icon_probe,
 };
 
 #[derive(Default)]
@@ -241,7 +241,13 @@ pub(crate) fn result_row(
                 ctx.hide_window();
                 return;
             }
-            record_launch(&settings, &id, &title, stats_top);
+            record_launch(
+                &settings,
+                &id,
+                &title,
+                result_launch_target(&result_for_actions),
+                stats_top,
+            );
             if let Some(target) = target.as_deref() {
                 launch::open_path_async(target);
                 ctx.hide_window();

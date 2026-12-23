@@ -142,6 +142,7 @@ pub(crate) fn spawn_application_pipeline(
     priorities: Signal<Vec<PriorityEntry>>,
     history_mode: Signal<bool>,
     preferred_ids: Vec<String>,
+    settings: Arc<RwLock<Settings>>,
 ) -> ApplicationWorker {
     let query_for_applications = query;
     let results_for_applications = results;
@@ -204,7 +205,7 @@ pub(crate) fn spawn_application_pipeline(
         }
         status_for_applications.set(response.status);
     });
-    ApplicationWorker::spawn(application_sender, preferred_ids)
+    ApplicationWorker::spawn(application_sender, preferred_ids, settings)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -28,6 +28,7 @@ mod monitor;
 mod native_host;
 mod native_plugins;
 mod paint_trace;
+mod path_cache;
 mod path_probe;
 mod plugin_limits;
 mod plugin_transport;
@@ -255,6 +256,11 @@ fn main() {
 
     let results = signal(SearchModel::new().results().to_vec());
     let provider_results = Rc::new(RefCell::new(ProviderResults::default()));
+    {
+        let mut providers = provider_results.borrow_mut();
+        providers.settings = Some(Arc::clone(&shared_settings));
+        providers.path_cache = Some(path_cache::PathCache::spawn());
+    }
     let plugin_actions = Rc::new(RefCell::new(HashMap::<String, PluginAction>::new()));
     let result_source = results;
     let scroll_request_for_rows = signal(false);
@@ -439,6 +445,7 @@ fn main() {
         priorities,
         history_mode,
         preferred_result_ids,
+        Arc::clone(&shared_settings),
     );
 
     let everything_worker = background_tasks::spawn_everything_pipeline(

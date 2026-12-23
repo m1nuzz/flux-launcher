@@ -40,6 +40,14 @@ pub(crate) fn record_query_history(
     save_settings_async(settings);
 }
 
+/// The launch target worth storing for a result. System rows, placeholders and
+/// plugin results with URI targets keep no filesystem path.
+pub(crate) fn result_launch_target(result: &SearchResult) -> Option<&str> {
+    matches!(result.kind, ResultKind::Application | ResultKind::File)
+        .then_some(result.target.as_deref())
+        .flatten()
+}
+
 /// Record one launch of an opened result for the top-opened list. Call it
 /// wherever the launcher actually opens something (Enter on a result, row
 /// click, run-as-admin, open-location); pure action executions without an
@@ -48,12 +56,13 @@ pub(crate) fn record_launch(
     settings: &Arc<RwLock<Settings>>,
     id: &str,
     title: &str,
+    target: Option<&str>,
     stats_top: Signal<String>,
 ) {
     let Ok(mut settings_guard) = settings.write() else {
         return;
     };
-    settings_guard.record_launch(id, title);
+    settings_guard.record_launch_at(id, title, target, flux_core::now_unix());
     let counts = settings_guard.launch_counts.clone();
     drop(settings_guard);
     stats_top.set(super::settings_stats::top_launches_block(&counts));
