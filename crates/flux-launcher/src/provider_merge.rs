@@ -315,6 +315,26 @@ mod tests {
     }
 
     #[test]
+    fn excluded_pinned_file_keeps_its_ranked_slot_and_remaining_rows_follow_provider_order() {
+        let pinned = everything_file(r"C:\Scripts\pinned.txt");
+        let newest = everything_file(r"C:\Scripts\a.txt");
+        let older = everything_file(r"C:\Scripts\b.txt");
+        // The ranker put the pinned row first and swapped the two plain
+        // files; Everything still reports its own date order for all three.
+        let mut merged = vec![pinned.clone(), older.clone(), newest.clone()];
+        let provider_order = vec![pinned.clone(), newest.clone(), older.clone()];
+        let excluded = HashSet::from([pinned.id.clone()]);
+        let before = merged.clone();
+
+        preserve_everything_file_order(&mut merged, &provider_order, &excluded, true);
+
+        assert_eq!(merged[0].id, pinned.id);
+        assert_eq!(merged[1].id, newest.id);
+        assert_eq!(merged[2].id, older.id);
+        assert_same_rows(&before, &merged);
+    }
+
+    #[test]
     fn application_duplicates_merge_by_canonical_target_and_prefer_start_menu() {
         let app_paths = SearchResult {
             id: String::from("application:app-paths:chrome"),
