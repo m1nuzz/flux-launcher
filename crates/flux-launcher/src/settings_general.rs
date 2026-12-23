@@ -96,9 +96,19 @@ pub(crate) fn build_general_tab(ui: &SettingsUi) -> Element {
                                     Element::switch(ui.clear_query_on_activation),
                                 ),
                                 Element::setting_row_desc(
+                                    "Rank frequently opened apps higher",
+                                    "Off keeps application results (including .cmd, .bat and .url shortcuts) ordered by match quality only; on ranks them by match quality and launch history",
+                                    Element::switch(ui.prioritize_frequent_apps),
+                                ),
+                                Element::setting_row_desc(
                                     "Rank frequently opened files higher",
                                     "Off keeps files and folders newest first; on ranks them by match quality and launch history",
                                     Element::switch(ui.prioritize_frequent_files),
+                                ),
+                                Element::setting_row_desc(
+                                    "Remember the result picked for each query",
+                                    "Lifts the exact result you chose last time when you type the same query again, even when its match is weaker or its usage score is lower",
+                                    Element::switch(ui.remember_query_picks),
                                 ),
                                 Element::setting_row_desc(
                                     "Windows startup",

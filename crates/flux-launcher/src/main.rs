@@ -218,6 +218,8 @@ fn main() {
     let visual_preview_generation = signal(0_u64);
     let clear_query_on_activation = signal(settings.clear_query_on_activation);
     let prioritize_frequent_files = signal(settings.prioritize_frequent_files);
+    let prioritize_frequent_apps = signal(settings.prioritize_frequent_apps);
+    let remember_query_picks = signal(settings.remember_query_picks);
     let start_with_windows = signal(settings.start_with_windows);
     let auto_enable_everything = signal(settings.auto_enable_everything);
     let update_checks_enabled = signal(settings.update_checks_enabled);
@@ -689,6 +691,8 @@ fn main() {
         launcher_preview_text,
         clear_query_on_activation,
         prioritize_frequent_files,
+        prioritize_frequent_apps,
+        remember_query_picks,
         start_with_windows,
         auto_enable_everything,
         update_checks_enabled,

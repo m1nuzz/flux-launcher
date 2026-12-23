@@ -82,6 +82,8 @@ pub(crate) fn apply_settings(ui: &SettingsUi, ctx: &mut EventCtx) {
         settings.launcher_height = configured_height;
         settings.clear_query_on_activation = ui.clear_query_on_activation.get();
         settings.prioritize_frequent_files = ui.prioritize_frequent_files.get();
+        settings.prioritize_frequent_apps = ui.prioritize_frequent_apps.get();
+        settings.remember_query_picks = ui.remember_query_picks.get();
         settings.start_with_windows = ui.start_with_windows.get();
         settings.update_checks_enabled = ui.update_checks_enabled.get();
         settings.update_interval_hours = ui
@@ -307,6 +309,8 @@ pub(crate) fn has_unsaved_changes(ui: &SettingsUi) -> bool {
         || settings.launcher_height != height
         || settings.clear_query_on_activation != ui.clear_query_on_activation.get()
         || settings.prioritize_frequent_files != ui.prioritize_frequent_files.get()
+        || settings.prioritize_frequent_apps != ui.prioritize_frequent_apps.get()
+        || settings.remember_query_picks != ui.remember_query_picks.get()
         || settings.start_with_windows != ui.start_with_windows.get()
         || settings.auto_enable_everything != ui.auto_enable_everything.get()
         || settings.update_checks_enabled != ui.update_checks_enabled.get()
@@ -443,6 +447,9 @@ fn reset_general(ui: &SettingsUi, defaults: &Settings) {
         .set(defaults.clear_query_on_activation);
     ui.prioritize_frequent_files
         .set(defaults.prioritize_frequent_files);
+    ui.prioritize_frequent_apps
+        .set(defaults.prioritize_frequent_apps);
+    ui.remember_query_picks.set(defaults.remember_query_picks);
     ui.start_with_windows.set(defaults.start_with_windows);
     ui.monitor_preference
         .set(monitor_preference_index(defaults.monitor_preference));
@@ -590,6 +597,8 @@ mod tests {
             launcher_preview_text: signal(String::new()),
             clear_query_on_activation: signal(stored.clear_query_on_activation),
             prioritize_frequent_files: signal(stored.prioritize_frequent_files),
+            prioritize_frequent_apps: signal(stored.prioritize_frequent_apps),
+            remember_query_picks: signal(stored.remember_query_picks),
             start_with_windows: signal(stored.start_with_windows),
             auto_enable_everything: signal(stored.auto_enable_everything),
             update_checks_enabled: signal(stored.update_checks_enabled),
@@ -759,18 +768,28 @@ mod tests {
     }
 
     #[test]
-    fn frequent_file_switch_has_draft_and_revert_semantics() {
+    fn ranking_switches_have_draft_and_revert_semantics() {
         let stored = Settings::default();
         let ui = fixture(&stored);
         assert!(!ui.prioritize_frequent_files.get());
+        assert!(!ui.prioritize_frequent_apps.get());
+        assert!(!ui.remember_query_picks.get());
         ui.prioritize_frequent_files.set(true);
+        ui.prioritize_frequent_apps.set(true);
+        ui.remember_query_picks.set(true);
         assert!(has_unsaved_changes(&ui));
         windui::testing::run_with_ctx(|ctx| revert_settings(&ui, ctx));
         assert!(!ui.prioritize_frequent_files.get());
+        assert!(!ui.prioritize_frequent_apps.get());
+        assert!(!ui.remember_query_picks.get());
         assert!(!has_unsaved_changes(&ui));
         ui.prioritize_frequent_files.set(true);
+        ui.prioritize_frequent_apps.set(true);
+        ui.remember_query_picks.set(true);
         reset_general(&ui, &Settings::default());
         assert!(!ui.prioritize_frequent_files.get());
+        assert!(!ui.prioritize_frequent_apps.get());
+        assert!(!ui.remember_query_picks.get());
     }
 
     #[test]
