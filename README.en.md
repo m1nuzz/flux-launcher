@@ -45,7 +45,7 @@ Flux is designed for users who want a fast, keyboard-first Windows launcher with
 
 ## Install
 
-For most users, install Flux Launcher CN with the [latest Windows 11 installer](https://github.com/lvxingqi/flux-launcher-cn/releases/latest/download/FluxLauncherCN-Setup.exe). The installer is the recommended option, registers Flux in Windows startup with **Start Flux Launcher CN automatically with Windows** enabled by default, and adds a Start Menu shortcut. The same setting can be changed later in `Settings > General > Windows startup`.
+For most users, install Flux Launcher CN with the [latest Windows 11 installer](https://github.com/lvxingqi/flux-launcher-cn/releases/latest/download/FluxLauncherCN-Setup.exe). The installer automatically selects Simplified Chinese or English based on the Windows display language, and lets users change the selection in the wizard. It registers Flux in Windows startup with **Start Flux Launcher CN automatically with Windows** enabled by default, and adds a Start Menu shortcut. The same setting can be changed later in `Settings > General > Windows startup`.
 
 You can also install or upgrade Flux with WinGet:
 

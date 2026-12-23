@@ -16,6 +16,13 @@
 - **许可文本：** [`vendor/windui/LICENSE-MIT`](vendor/windui/LICENSE-MIT) 与 [`vendor/windui/LICENSE-APACHE`](vendor/windui/LICENSE-APACHE)。分发时两份文本均随安装包提供。
 - **本地状态：** WindUI 源码在本仓库 vendor 快照中有本地修改；该状态不改变组件声明的许可，亦不表示所有 WindUI 代码均由 Flux Launcher CN 作者创作。
 
+## Inno Setup 简体中文消息翻译
+
+- **文件：** `packaging/installer/languages/ChineseSimplified.isl`。
+- **来源：** [kira-96/Inno-Setup-Chinese-Simplified-Translation](https://github.com/kira-96/Inno-Setup-Chinese-Simplified-Translation)，固定至提交 `1ff90acc4ed4aee82b1cda43253243deee3daed4`（2026-08-19）。该项目标注 Inno Setup 6.5.0+，翻译维护者为 Zhenghan Yang（Kira）。
+- **许可：** MIT；许可文本随仓库保存在 `packaging/installer/languages/LICENSE-ChineseSimplified-MIT.txt`，安装时复制到 `{app}/licenses/installer-language/`。
+- **用途：** 仅作为 Inno Setup 安装向导简体中文消息资源，不是 Flux Launcher CN 应用 UI 翻译。
+
 ## 其他依赖
 
 Rust 依赖的许可及版本以各依赖包自身的声明和 `Cargo.lock` 为准。新增或替换依赖时，应先核对其许可、版权/署名要求及再分发条件，并在必要时更新本文件和安装包中的许可材料。此处不将根目录 MIT 许可扩展到依赖树中的第三方代码。当前文件明确列出 WindUI，但**不是一份已经穷举并核验完整 Cargo 直接及传递依赖的许可清单**；在发布前应按实际构建/分发依赖图核对是否还需附加声明或许可文本。

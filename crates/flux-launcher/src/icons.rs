@@ -257,6 +257,39 @@ pub(crate) fn tray_icon() -> Vec<u8> {
     icon
 }
 
+/// The launcher window/class icon is rendered by the taskbar and shell at 32 px or larger.
+/// Keep its source raster at 32×32 instead of reusing the 16×16 notification-area icon.
+pub(crate) fn window_icon() -> Vec<u8> {
+    const ICON_SIZE: usize = 32;
+    let decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!(
+        "../../../assets/ico.png"
+    )));
+    let Ok(mut reader) = decoder.read_info() else {
+        return tray_icon();
+    };
+    let mut source = vec![0; reader.output_buffer_size()];
+    let Ok(info) = reader.next_frame(&mut source) else {
+        return tray_icon();
+    };
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return tray_icon();
+    }
+
+    let source = &source[..info.buffer_size()];
+    let mut icon = vec![0_u8; ICON_SIZE * ICON_SIZE * 4];
+    for y in 0..ICON_SIZE {
+        let source_y = y * info.height as usize / ICON_SIZE;
+        for x in 0..ICON_SIZE {
+            let source_x = x * info.width as usize / ICON_SIZE;
+            let source_index = (source_y * info.width as usize + source_x) * 4;
+            let target_index = (y * ICON_SIZE + x) * 4;
+            icon[target_index..target_index + 4]
+                .copy_from_slice(&source[source_index..source_index + 4]);
+        }
+    }
+    icon
+}
+
 pub(crate) fn icon_completion_generation_changed(previous: u64, current: u64) -> bool {
     previous != current
 }

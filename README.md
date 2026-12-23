@@ -46,7 +46,7 @@ Flux Launcher CN 面向希望拥有一款快速、键盘优先、外观原生、
 
 ## 安装
 
-对于大多数用户，推荐使用[最新的 Windows 11 安装程序](https://github.com/lvxingqi/flux-launcher-cn/releases/latest/download/FluxLauncherCN-Setup.exe)安装 Flux Launcher CN。安装程序是推荐选项，会默认勾选 **Start Flux Launcher automatically with Windows**（随 Windows 自动启动 Flux Launcher CN）并创建开始菜单快捷方式。该设置之后可在 `Settings > General > Windows startup` 中更改。
+对于大多数用户，推荐使用[最新的 Windows 11 安装程序](https://github.com/lvxingqi/flux-launcher-cn/releases/latest/download/FluxLauncherCN-Setup.exe)安装 Flux Launcher CN。安装向导会根据 Windows 显示语言自动选择简体中文或英文，也可在向导中手动切换。安装程序会默认勾选 **随 Windows 自动启动 Flux Launcher CN** 并创建开始菜单快捷方式。该设置之后可在 `Settings > General > Windows startup` 中更改。
 
 也可以通过 WinGet 安装或升级 Flux Launcher CN：
 

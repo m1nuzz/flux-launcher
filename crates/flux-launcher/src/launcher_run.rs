@@ -693,7 +693,7 @@ fn build_window_runtime(
     launcher_width: Signal<u16>,
     initial_monitor_preference: flux_core::MonitorPreference,
 ) -> WindowBootstrap {
-    let window_icon = icons::tray_icon();
+    let window_icon = icons::window_icon();
     WindowBootstrap::new(
         settings_visible.get(),
         everything_prompt_visible_at_start,

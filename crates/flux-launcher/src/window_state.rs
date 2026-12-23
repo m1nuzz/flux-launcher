@@ -38,8 +38,8 @@ impl WindowBootstrap {
             0,
         );
         let mut app = App::new("Flux Launcher CN", initial_width, initial_height).icon_rgba(
-            16,
-            16,
+            32,
+            32,
             window_icon,
         );
         if let Some((x, y)) =

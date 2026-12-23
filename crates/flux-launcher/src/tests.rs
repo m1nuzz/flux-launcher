@@ -13,6 +13,7 @@ use crate::icons::{
     IconExtractionRoute, ResultIconView, ShellIconCache, MAX_SHELL_EXTENSION_ICON_CACHE_ENTRIES,
     MAX_SHELL_ICON_CACHE_ENTRIES,
 };
+use crate::icons::{tray_icon, window_icon};
 use crate::keyboard::{history_cursor_step, is_run_as_admin_key, select_history_result};
 use crate::query::{
     merge_application_duplicates, normalize_built_in_executable_targets,
@@ -89,6 +90,12 @@ fn bundled_obsidian_icon_decodes_to_32_pixel_rgba_bitmap() {
     let icon = obsidian_icon_rgba().expect("bundled Obsidian icon should decode");
     assert_eq!(icon.len(), 32 * 32 * 4);
     assert!(icon.chunks_exact(4).any(|pixel| pixel[3] > 0));
+}
+
+#[test]
+fn launcher_window_icon_uses_32_pixel_rgba_while_tray_icon_stays_16_pixel() {
+    assert_eq!(window_icon().len(), 32 * 32 * 4);
+    assert_eq!(tray_icon().len(), 16 * 16 * 4);
 }
 
 #[test]

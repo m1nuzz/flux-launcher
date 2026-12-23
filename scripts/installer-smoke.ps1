@@ -93,9 +93,9 @@ function Assert-InstallerConfiguration {
     $installerScript = Get-Content -Path $installerScriptPath -Raw
     $requiredDirectives = @(
         '[Tasks]',
-        'Name: "startup"; Description: "Start Flux Launcher CN automatically with Windows"; GroupDescription: "Windows startup:"',
+        'Name: "startup"; Description: "{cm:StartupTask}"; GroupDescription: "{cm:StartupTaskGroup}"',
         '[Run]',
-        'Filename: "{app}\{#AppExeName}"; Description: "Launch Flux Launcher CN now"; Flags: nowait postinstall skipifsilent',
+        'Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchNow}"; Flags: nowait postinstall skipifsilent',
         '[UninstallRun]',
         'Filename: "{app}\{#AppExeName}"; Parameters: "--shutdown"; Flags: waituntilterminated skipifdoesntexist; RunOnceId: "FluxLauncherShutdown"',
         '[UninstallDelete]',
@@ -103,13 +103,51 @@ function Assert-InstallerConfiguration {
         'Type: filesandordirs; Name: "{group}"',
         'Type: filesandordirs; Name: "{userappdata}\FluxLauncherCN"',
         'Type: filesandordirs; Name: "{userappdata}\FluxLauncher"',
-        'Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "Additional shortcuts:"; Flags: unchecked',
+        'Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked',
         'Name: "{autodesktop}\Flux Launcher CN"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\flux-launcher.ico"; IconIndex: 0; Tasks: desktopicon',
         'IconFilename: "{app}\flux-launcher.ico"; IconIndex: 0'
     )
     foreach ($directive in $requiredDirectives) {
         if (-not $installerScript.Contains($directive)) {
             throw "Installer directive is missing: $directive"
+        }
+    }
+    foreach ($directive in @(
+        'LanguageDetectionMethod=uilanguage',
+        'SetupIconFile=flux-launcher.ico',
+        'Name: "english"; MessagesFile: "compiler:Default.isl"',
+        'Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"',
+        'english.StartupTask=Start Flux Launcher CN automatically with Windows',
+        'chinesesimplified.StartupTask=随 Windows 自动启动 Flux Launcher CN',
+        'english.LaunchNow=Launch Flux Launcher CN now',
+        'chinesesimplified.LaunchNow=立即启动 Flux Launcher CN',
+        'english.SameVersionInstalled=Flux Launcher CN version %1 is already installed. Uninstall it before running this installer again.',
+        'chinesesimplified.SameVersionInstalled=Flux Launcher CN %1 版本已安装。请先卸载现有版本，再运行此安装程序。',
+        "RegQueryStringValue(HKEY_AUTO, UninstallKey, 'DisplayVersion', InstalledVersion) and",
+        'function InitializeSetup(): Boolean;',
+        'procedure InitializeWizard();',
+        'function PrepareToInstall(var NeedsRestart: Boolean): String;',
+        'if not WizardSilent and',
+        'if WizardSilent then',
+        'CustomMessage(',
+        'Abort;'
+    )) {
+        if (-not $installerScript.Contains($directive)) {
+            throw "Installer localization directive is missing: $directive"
+        }
+    }
+    $translationPath = Join-Path $PSScriptRoot "..\packaging\installer\languages\ChineseSimplified.isl"
+    $translationLicensePath = Join-Path $PSScriptRoot "..\packaging\installer\languages\LICENSE-ChineseSimplified-MIT.txt"
+    if (-not (Test-Path -LiteralPath $translationPath -PathType Leaf)) {
+        throw "Bundled Simplified Chinese Inno messages were not found: $translationPath"
+    }
+    if (-not (Test-Path -LiteralPath $translationLicensePath -PathType Leaf)) {
+        throw "Bundled Inno translation license was not found: $translationLicensePath"
+    }
+    $translation = Get-Content -Path $translationPath -Raw
+    foreach ($entry in @('LanguageName=简体中文', 'LanguageID=$0804', '[Messages]', '[CustomMessages]', 'AdditionalIcons=附加快捷方式：', 'CreateDesktopIcon=创建桌面快捷方式(&D)')) {
+        if (-not $translation.Contains($entry)) {
+            throw "Simplified Chinese Inno message entry is missing: $entry"
         }
     }
 }
