@@ -97,6 +97,11 @@ pub(crate) fn build_general_tab(ui: &SettingsUi) -> Element {
                                     Element::switch(ui.clear_query_on_activation),
                                 ),
                                 Element::setting_row_desc(
+                                    "Rank frequently opened files higher",
+                                    "Off keeps files and folders newest first; on ranks them by match quality and launch history",
+                                    Element::switch(ui.prioritize_frequent_files),
+                                ),
+                                Element::setting_row_desc(
                                     "Windows startup",
                                     "Start Flux automatically with Windows",
                                     Element::switch(ui.start_with_windows),

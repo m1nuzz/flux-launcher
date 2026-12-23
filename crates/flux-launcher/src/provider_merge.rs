@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 use flux_core::{ResultKind, ResultSource, SearchResult};
@@ -122,45 +122,45 @@ fn is_everything_file(result: &SearchResult) -> bool {
 /// Keep Everything's native modified-date order for non-application files.
 ///
 /// The global ranker still decides which provider tier occupies each result
-/// slot, so application results remain first. Only the Everything file slots
-/// whose rows are actually present in the provider's own answer are replaced,
-/// in the order returned by the date-sorted IPC query. Rows injected from
-/// history, or found by the path probe under a different source, stay where
-/// ranking put them instead of being overwritten by a misaligned zip.
+/// slot, so application results remain first. Only unexcluded Everything file
+/// slots whose rows are present in the provider's own answer are replaced, in
+/// the order returned by the date-sorted IPC query. Pinned or remembered files
+/// stay where ranking put them, and rows injected from history or found by the
+/// path probe are never overwritten by a misaligned zip.
 pub(crate) fn preserve_everything_file_order(
     merged: &mut [SearchResult],
     provider_order: &[SearchResult],
+    excluded_ids: &HashSet<String>,
+    reorder_files: bool,
 ) {
-    let mut available = merged
-        .iter()
-        .filter(|result| is_everything_file(result))
-        .map(|result| (result.id.clone(), result.clone()))
-        .collect::<HashMap<_, _>>();
+    if !reorder_files {
+        return;
+    }
+    let eligible =
+        |result: &SearchResult| is_everything_file(result) && !excluded_ids.contains(&result.id);
     let provider_ids = provider_order
         .iter()
         .filter(|result| is_everything_file(result))
         .map(|result| result.id.as_str())
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<HashSet<_>>();
+    let mut available = merged
+        .iter()
+        .filter(|result| eligible(result))
+        .map(|result| (result.id.clone(), result.clone()))
+        .collect::<HashMap<_, _>>();
     let slots = merged
         .iter()
         .enumerate()
-        .filter(|(_, result)| {
-            is_everything_file(result)
-                && available.contains_key(&result.id)
-                && provider_ids.contains(result.id.as_str())
-        })
+        .filter(|(_, result)| eligible(result) && provider_ids.contains(result.id.as_str()))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
 
     let mut filled = 0;
-    for provider_result in provider_order
-        .iter()
-        .filter(|result| is_everything_file(result))
-    {
+    for provider_row in provider_order.iter().filter(|result| eligible(result)) {
         if filled >= slots.len() {
             break;
         }
-        let Some(result) = available.remove(&provider_result.id) else {
+        let Some(result) = available.remove(&provider_row.id) else {
             continue;
         };
         merged[slots[filled]] = result;
@@ -213,7 +213,7 @@ mod tests {
         let mut merged = vec![application.clone(), older, newest];
         let provider_order = vec![merged[2].clone(), merged[1].clone()];
 
-        preserve_everything_file_order(&mut merged, &provider_order);
+        preserve_everything_file_order(&mut merged, &provider_order, &HashSet::new(), true);
 
         assert_eq!(merged[0].id, application.id);
         assert_eq!(merged[1].id, newest_id);
@@ -248,7 +248,7 @@ mod tests {
         let provider_order = vec![newest.clone(), older.clone()];
         let before = merged.clone();
 
-        preserve_everything_file_order(&mut merged, &provider_order);
+        preserve_everything_file_order(&mut merged, &provider_order, &HashSet::new(), true);
 
         assert_eq!(merged[0].id, injected.id);
         assert_eq!(merged[1].id, newest.id);
@@ -269,7 +269,7 @@ mod tests {
         ];
         let before = merged.clone();
 
-        preserve_everything_file_order(&mut merged, &provider_order);
+        preserve_everything_file_order(&mut merged, &provider_order, &HashSet::new(), true);
 
         assert_eq!(merged[0].id, duplicate.id);
         assert_eq!(merged[1].id, newest.id);
@@ -304,7 +304,7 @@ mod tests {
 
         for (merged, provider_order) in scenarios {
             let mut reordered = merged.clone();
-            preserve_everything_file_order(&mut reordered, &provider_order);
+            preserve_everything_file_order(&mut reordered, &provider_order, &HashSet::new(), true);
             assert_same_rows(&merged, &reordered);
             let unique = reordered
                 .iter()

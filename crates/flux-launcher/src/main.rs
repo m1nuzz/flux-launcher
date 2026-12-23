@@ -214,6 +214,7 @@ fn main() {
     ));
     let visual_preview_generation = signal(0_u64);
     let clear_query_on_activation = signal(settings.clear_query_on_activation);
+    let prioritize_frequent_files = signal(settings.prioritize_frequent_files);
     let start_with_windows = signal(settings.start_with_windows);
     let auto_enable_everything = signal(settings.auto_enable_everything);
     let update_checks_enabled = signal(settings.update_checks_enabled);
@@ -302,6 +303,7 @@ fn main() {
         settings_visible,
         Rc::clone(&action_window_slot),
         show_results,
+        Rc::clone(&provider_results),
     );
 
     let everything_install_prompt = ui_dialogs::build_everything_install_prompt(
@@ -680,6 +682,7 @@ fn main() {
         launcher_height_slider,
         launcher_preview_text,
         clear_query_on_activation,
+        prioritize_frequent_files,
         start_with_windows,
         auto_enable_everything,
         update_checks_enabled,
@@ -783,6 +786,11 @@ fn main() {
         window_op.clone(),
         Rc::clone(&visual_preview_slot),
     );
+    let path_cache_for_window = provider_results
+        .borrow()
+        .path_cache
+        .clone()
+        .unwrap_or_default();
     app_shell::run_launcher(
         app,
         tray,
@@ -816,5 +824,6 @@ fn main() {
         Arc::clone(&shared_settings),
         selection_color,
         theme_handle,
+        path_cache_for_window,
     );
 }

@@ -8,6 +8,14 @@ use super::provider_snapshot::refresh_merged_results;
 use super::settings_shell::{settings_group, settings_scroll_gutter};
 use super::settings_ui::SettingsUi;
 
+pub(crate) fn priority_kind_label(entry: &flux_core::PriorityEntry) -> &'static str {
+    if entry.id.starts_with("application:") || flux_core::is_application_path(&entry.target) {
+        "Application"
+    } else {
+        "File"
+    }
+}
+
 pub(crate) fn build_priority_list(ui: &SettingsUi) -> Element {
     let settings_for_priority_ui = Arc::clone(&ui.shared_settings);
     let providers_for_priority_ui = Rc::clone(&ui.providers);
@@ -27,6 +35,7 @@ pub(crate) fn build_priority_list(ui: &SettingsUi) -> Element {
                 .unwrap_or_default();
             let title = entry.title.clone();
             let target = entry.target.clone();
+            let kind_label = priority_kind_label(&entry);
             let settings_for_up = Arc::clone(&settings_for_priority_ui);
             let settings_for_down = Arc::clone(&settings_for_priority_ui);
             let settings_for_remove = Arc::clone(&settings_for_priority_ui);
@@ -71,6 +80,13 @@ pub(crate) fn build_priority_list(ui: &SettingsUi) -> Element {
                                 .truncate(Truncate::End),
                         ),
                 )
+                .child(
+                    Element::label(kind_label)
+                        .font_size(11.0)
+                        .fg_role(Role::TextSubtle)
+                        .width(78)
+                        .max_lines(1),
+                )
                 .child(Element::button("↑").small().neutral().on_click(move |ctx| {
                     if move_priority_entry(&settings_for_up, priorities, &id_for_up, -1) {
                         refresh_merged_results(
@@ -110,15 +126,13 @@ pub(crate) fn build_priority_list(ui: &SettingsUi) -> Element {
 
 pub(crate) fn build_priorities_empty(ui: &SettingsUi) -> Element {
     let priorities = ui.priorities;
-    Element::label(
-        "No explicit priorities yet. Select an application, press Right, then choose Set as priority.",
-    )
-    .font_size(12.0)
-    .fg_role(Role::TextSubtle)
-    .max_lines(2)
-    .truncate(Truncate::End)
-    .width_match()
-    .visible_when(move || priorities.get().is_empty())
+    Element::label("No explicit priorities yet. Select an application or file, press Right, then choose Set as priority.")
+        .font_size(12.0)
+        .fg_role(Role::TextSubtle)
+        .max_lines(2)
+        .truncate(Truncate::End)
+        .width_match()
+        .visible_when(move || priorities.get().is_empty())
 }
 
 pub(crate) fn build_priorities_tab(
@@ -134,9 +148,44 @@ pub(crate) fn build_priorities_tab(
             Element::row()
                 .width_match()
                 .child(Element::col().weight(1.0).spacing(16).child(settings_group(
-                    "Ranked applications",
-                    vec![priorities_empty, priority_list],
+                    "Ranked results",
+                    vec![
+                        Element::label("Applications always rank above files; file pins order files among themselves.")
+                            .font_size(11.0)
+                            .fg_role(Role::TextSubtle)
+                            .max_lines(2)
+                            .width_match(),
+                        priorities_empty,
+                        priority_list,
+                    ],
                 )))
                 .child(settings_scroll_gutter()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn priority_kind_labels_cover_apps_files_cmd_and_uwp() {
+        let uwp = flux_core::PriorityEntry {
+            id: String::from("application:uwp:notes"),
+            title: String::from("Notes"),
+            target: String::from(r"shell:AppsFolder\Microsoft.WindowsNotes_cw5n1h2txyewy!App"),
+        };
+        assert_eq!(priority_kind_label(&uwp), "Application");
+        let cmd = flux_core::PriorityEntry {
+            id: String::from(r"file:C:\Scripts\run.cmd"),
+            title: String::from("run"),
+            target: String::from(r"C:\Scripts\run.cmd"),
+        };
+        assert_eq!(priority_kind_label(&cmd), "Application");
+        let text = flux_core::PriorityEntry {
+            id: String::from(r"file:C:\Notes\run.txt"),
+            title: String::from("run"),
+            target: String::from(r"C:\Notes\run.txt"),
+        };
+        assert_eq!(priority_kind_label(&text), "File");
+    }
 }

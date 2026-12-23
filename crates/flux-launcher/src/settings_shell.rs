@@ -19,7 +19,7 @@ const ICON_FONT: &str = "Segoe Fluent Icons";
 const TAB_DESCRIPTIONS: [&str; 5] = [
     "Startup, activation and update behavior.",
     "Caret, selection color and launcher size.",
-    "Applications that always rank first.",
+    "Applications and files that rank first within their group.",
     "File, note and web search providers.",
     "What you searched and opened.",
 ];

@@ -84,28 +84,43 @@ impl PathCache {
             .unwrap_or(false)
     }
 
-    /// Schedules a background existence check when the candidate target set
-    /// changed or the previous check is older than the refresh interval.
+    /// Schedules a background existence check when the previous check is older
+    /// than the refresh interval.
     pub(crate) fn request_refresh(&self, settings: &Settings) {
+        self.schedule(settings, false);
+    }
+
+    /// Schedules an immediate background existence check (window show, or a
+    /// known settings change).
+    pub(crate) fn request_refresh_force(&self, settings: &Settings) {
+        self.schedule(settings, true);
+    }
+
+    fn schedule(&self, settings: &Settings, force: bool) {
         let Some(sender) = self.sender.lock().ok().and_then(|guard| guard.clone()) else {
             return;
         };
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if let Some((sent_at, paths)) = &state.last_request {
-            if sent_at.elapsed() < REFRESH_INTERVAL {
-                return;
+        if !force {
+            if let Some((sent_at, _)) = &state.last_request {
+                if sent_at.elapsed() < REFRESH_INTERVAL {
+                    return;
+                }
             }
-            let candidates = candidate_targets(settings);
-            if candidates == *paths {
-                return;
-            }
-            let _ = sender.try_send(candidates.clone());
-            state.last_request = Some((Instant::now(), candidates));
-            return;
         }
         let candidates = candidate_targets(settings);
+        let same_as_last = state
+            .last_request
+            .as_ref()
+            .is_some_and(|(_, paths)| paths == &candidates);
+        if !force && same_as_last {
+            if let Some((sent_at, _)) = &mut state.last_request {
+                *sent_at = Instant::now();
+            }
+            return;
+        }
         if sender.try_send(candidates.clone()).is_ok() {
             state.last_request = Some((Instant::now(), candidates));
         }
@@ -142,6 +157,35 @@ mod tests {
         let cache = PathCache::from_valid_targets(&[r"C:\Scripts\backup.cmd"]);
         assert!(cache.is_valid(r"C:\Scripts\backup.cmd"));
         assert!(!cache.is_valid(r"C:\Scripts\missing.cmd"));
+    }
+
+    #[test]
+    fn background_worker_revalidates_deleted_files() {
+        let directory =
+            std::env::temp_dir().join(format!("flux-path-cache-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("exists.txt");
+        std::fs::write(&file, b"ok").unwrap();
+        let target = file.to_string_lossy().replace('/', "\\");
+        let mut settings = Settings::default();
+        settings.record_launch_at("file:cached", "exists", Some(&target), 1_000);
+
+        let cache = PathCache::spawn();
+        cache.request_refresh_force(&settings);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !cache.is_valid(&target) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(cache.is_valid(&target));
+
+        std::fs::remove_file(&file).unwrap();
+        cache.request_refresh_force(&settings);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while cache.is_valid(&target) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!cache.is_valid(&target));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

@@ -9,7 +9,8 @@ use windui::event::{Key, KeyEvent};
 use windui::signal::Signal;
 
 use super::history_priorities::{
-    record_launch, record_query_history, result_launch_target, set_result_priority,
+    record_file_pick_for_open, record_launch, record_query_history, result_launch_target,
+    set_result_priority,
 };
 use super::hotkeys;
 use super::input_keys::{
@@ -632,6 +633,18 @@ pub(crate) fn register_key_handlers(
                             if executed {
                                 // Priority assignment opens nothing; every other
                                 // executed action runs its result.
+                                if matches!(action.kind, ActionKind::Open | ActionKind::RunAsAdmin)
+                                {
+                                    let baseline =
+                                        providers_for_keys.borrow().published_file_baseline.clone();
+                                    record_file_pick_for_open(
+                                        &settings_for_history_for_keys,
+                                        &query,
+                                        &result,
+                                        history_mode_for_keys.get(),
+                                        baseline.as_ref(),
+                                    );
+                                }
                                 if !matches!(action.kind, ActionKind::SetPriority) {
                                     record_launch(
                                         &settings_for_history_for_keys,
@@ -672,6 +685,14 @@ pub(crate) fn register_key_handlers(
             ) {
                 if let Some(target) = result.target.as_deref() {
                     if launch::run_as_admin(target) {
+                        let baseline = providers_for_keys.borrow().published_file_baseline.clone();
+                        record_file_pick_for_open(
+                            &settings_for_history_for_keys,
+                            &query,
+                            &result,
+                            history_mode_for_keys.get(),
+                            baseline.as_ref(),
+                        );
                         record_launch(
                             &settings_for_history_for_keys,
                             &result.id,
@@ -802,6 +823,14 @@ pub(crate) fn register_key_handlers(
                         launch::open_recycle_bin_async();
                         window_op_for_keys.hide_window();
                     } else if let Some(target) = result.target.as_deref() {
+                        let baseline = providers_for_keys.borrow().published_file_baseline.clone();
+                        record_file_pick_for_open(
+                            &settings_for_history_for_keys,
+                            &query,
+                            &result,
+                            history_mode_for_keys.get(),
+                            baseline.as_ref(),
+                        );
                         record_launch(
                             &settings_for_history_for_keys,
                             &result.id,

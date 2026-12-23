@@ -82,10 +82,15 @@ pub(crate) fn actions_for_result(
         return actions;
     }
     if result.target.is_some() {
-        if matches!(result.kind, ResultKind::Application) {
+        if matches!(result.kind, ResultKind::Application | ResultKind::File) {
+            let label = if matches!(result.kind, ResultKind::Application) {
+                "Set as priority (move to top)"
+            } else {
+                "Set as priority (top of files)"
+            };
             actions.push(ActionItem {
                 id: format!("{}:set-priority", result.id),
-                label: String::from("Set as priority (move to top)"),
+                label: String::from(label),
                 kind: ActionKind::SetPriority,
             });
         }
@@ -329,5 +334,34 @@ mod tests {
         assert!(flag.get());
         flag.set(false);
         assert!(arm_recycle_confirmation(&flag));
+    }
+
+    #[test]
+    fn file_results_offer_top_of_files_priority_and_system_rows_do_not() {
+        let file = SearchResult::file(
+            String::from(r"C:\Notes\plan.txt"),
+            String::from("plan.txt"),
+            String::from(r"C:\Notes"),
+        );
+        let folder = SearchResult::from_existing_path(r"C:\Notes\Projects");
+        let actions = actions_for_result(&file, &std::collections::HashMap::new());
+        assert_eq!(actions[0].label, "Set as priority (top of files)");
+        assert!(matches!(actions[0].kind, ActionKind::SetPriority));
+        let folder_actions = actions_for_result(&folder, &std::collections::HashMap::new());
+        assert_eq!(folder_actions[0].label, "Set as priority (top of files)");
+
+        let placeholder = SearchResult {
+            id: String::from("calc"),
+            title: String::from("= 1"),
+            subtitle: String::new(),
+            kind: ResultKind::Placeholder,
+            source: ResultSource::Plugin,
+            target: None,
+        };
+        assert!(
+            !actions_for_result(&placeholder, &std::collections::HashMap::new())
+                .iter()
+                .any(|action| matches!(action.kind, ActionKind::SetPriority))
+        );
     }
 }

@@ -79,6 +79,32 @@ pub(crate) struct ProviderResults {
     pub(crate) settings: Option<Arc<RwLock<Settings>>>,
     /// Background-validated existence cache for remembered file targets.
     pub(crate) path_cache: Option<PathCache>,
+    /// Newest ordinary file of the raw Everything response for the last
+    /// published query, used to decide whether an opened file clears its
+    /// per-query memory.
+    pub(crate) published_file_baseline: Option<PublishedFileBaseline>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublishedFileBaseline {
+    pub(crate) query: String,
+    pub(crate) newest_file_id: Option<String>,
+}
+
+fn capture_file_baseline(providers: &ProviderResults, query: &str) -> PublishedFileBaseline {
+    let newest_file_id = if providers.everything_ready {
+        providers
+            .everything
+            .iter()
+            .find(|result| result.kind == flux_core::ResultKind::File)
+            .map(|result| result.id.clone())
+    } else {
+        None
+    };
+    PublishedFileBaseline {
+        query: query.to_owned(),
+        newest_file_id,
+    }
 }
 
 impl ProviderResults {
@@ -104,6 +130,7 @@ impl ProviderResults {
         self.typing_active = true;
         self.pending_publish = false;
         self.published_providers = false;
+        self.published_file_baseline = None;
     }
 
     /// Arm the probe gate for this generation: the snapshot is not complete
@@ -212,7 +239,24 @@ impl ProviderResults {
             .collect::<Vec<_>>();
         let mut merged = merge_application_duplicates(collected);
         rank_results_with_context(query, &mut merged, &context);
-        preserve_everything_file_order(&mut merged, &self.everything);
+        let prioritize_files = context.prioritize_frequent_files;
+        let mut excluded_file_ids = priorities.iter().cloned().collect::<HashSet<_>>();
+        if let Some(settings) = settings_guard.as_deref() {
+            for entry in &settings.priority_entries {
+                excluded_file_ids.insert(entry.id.clone());
+            }
+            if !prioritize_files {
+                if let Some(pick) = settings.file_pick_for(query) {
+                    excluded_file_ids.insert(pick.id.clone());
+                }
+            }
+        }
+        preserve_everything_file_order(
+            &mut merged,
+            &self.everything,
+            &excluded_file_ids,
+            !prioritize_files,
+        );
         merged.truncate(MAX_VISIBLE_RESULTS);
         trace_query_probe(query, &merged);
         merged
@@ -386,6 +430,7 @@ pub(crate) fn commit_provider_results(
         // query: the providers keep their data and the next key handler
         // republishes it once history mode ends.
         providers.published_query.clear();
+        providers.published_file_baseline = None;
         return;
     }
     let merged = providers.merged(query, priorities);
@@ -465,6 +510,8 @@ pub(crate) fn commit_provider_results(
         return;
     }
     providers.pending_publish = false;
+    let baseline = capture_file_baseline(providers, query);
+    providers.published_file_baseline = Some(baseline);
     providers.published_query = query.to_owned();
     providers.published_providers = true;
     // distinctUntilChanged: an identical snapshot must not rebuild the row
@@ -665,6 +712,8 @@ pub(crate) fn refresh_merged_results(
         ),
     );
     let mut providers = providers.borrow_mut();
+    let baseline = capture_file_baseline(&providers, &query.get());
+    providers.published_file_baseline = Some(baseline);
     providers.published_query = query.get();
     providers.pending_publish = false;
     drop(providers);
@@ -1796,5 +1845,145 @@ mod tests {
         assert!(!is_ordinary_history_query("foo|bar"));
         assert!(is_ordinary_history_query("run.cmd"));
         assert!(is_ordinary_history_query("backup"));
+    }
+
+    fn ids(rows: &[SearchResult]) -> Vec<&str> {
+        rows.iter().map(|row| row.id.as_str()).collect()
+    }
+
+    #[test]
+    fn three_files_remember_non_newest_open_and_reset_when_newest_opens() {
+        let new_prefix = everything_file(r"C:\New\report-z.txt");
+        let new_exact = everything_file(r"C:\New\report");
+        let old_used = everything_file(r"C:\Old\report-old.txt");
+        let settings = Settings::default();
+        let providers = providers_with_history(
+            settings,
+            &[r"C:\Old\report-old.txt"],
+            vec![new_prefix.clone(), new_exact.clone(), old_used.clone()],
+        );
+
+        let initial = providers.merged("report", &[]);
+        assert_eq!(
+            ids(&initial),
+            vec![
+                new_prefix.id.as_str(),
+                new_exact.id.as_str(),
+                old_used.id.as_str()
+            ]
+        );
+
+        let settings_arc = providers.settings.as_ref().unwrap().clone();
+        let baseline = capture_file_baseline(&providers, "report");
+        {
+            let mut guard = settings_arc.write().unwrap();
+            assert!(crate::history_priorities::update_file_pick_on_open(
+                &mut guard,
+                "report",
+                &old_used,
+                false,
+                Some(&baseline),
+            ));
+        }
+        let after_old = providers.merged("report", &[]);
+        assert_eq!(
+            ids(&after_old),
+            vec![
+                old_used.id.as_str(),
+                new_prefix.id.as_str(),
+                new_exact.id.as_str()
+            ]
+        );
+
+        {
+            let mut guard = settings_arc.write().unwrap();
+            assert!(crate::history_priorities::update_file_pick_on_open(
+                &mut guard,
+                "report",
+                &new_prefix,
+                false,
+                Some(&baseline),
+            ));
+        }
+        let after_new = providers.merged("report", &[]);
+        assert_eq!(
+            ids(&after_new),
+            vec![
+                new_prefix.id.as_str(),
+                new_exact.id.as_str(),
+                old_used.id.as_str()
+            ]
+        );
+    }
+
+    #[test]
+    fn decayed_zero_score_keeps_newer_file_above_old_history_candidate() {
+        let new_row = SearchResult::file(
+            r"C:\Alpha\report.txt".to_owned(),
+            "report.txt".to_owned(),
+            r"C:\Alpha".to_owned(),
+        );
+        let old_row = SearchResult::from_existing_path(r"C:\Beta\report.txt");
+        let now = now_unix();
+        let mut settings = Settings {
+            prioritize_frequent_files: true,
+            ..Settings::default()
+        };
+        settings.launch_counts.insert(
+            old_row.id.clone(),
+            flux_core::LaunchCount {
+                title: String::from("report.txt"),
+                count: 5,
+                target: Some(r"C:\Beta\report.txt".to_owned()),
+                last_used_unix: now,
+                frecency_score: 0,
+            },
+        );
+        let providers =
+            providers_with_history(settings, &[r"C:\Beta\report.txt"], vec![new_row.clone()]);
+        let merged = providers.merged("report", &[]);
+        assert_eq!(merged[0].id, new_row.id);
+        assert_eq!(merged[1].id, old_row.id);
+
+        if let Some(settings) = providers.settings.as_ref() {
+            let mut guard = settings.write().unwrap();
+            let entry = guard.launch_counts.get_mut(&old_row.id).unwrap();
+            entry.frecency_score = 50_000;
+        }
+        let boosted = providers.merged("report", &[]);
+        assert_eq!(boosted[0].id, old_row.id);
+        assert_eq!(boosted[1].id, new_row.id);
+    }
+
+    #[test]
+    fn on_mode_ignores_file_picks_without_clearing_them_and_clear_history_resets() {
+        let new_row = everything_file(r"C:\New\report-z.txt");
+        let old_row = everything_file(r"C:\Old\report-old.txt");
+        let mut settings = Settings::default();
+        settings.remember_file_pick("report", &old_row.id, r"C:\Old\report-old.txt", now_unix());
+        settings.prioritize_frequent_files = true;
+        let providers = providers_with_history(
+            settings,
+            &[r"C:\Old\report-old.txt"],
+            vec![new_row.clone(), old_row.clone()],
+        );
+        let merged = providers.merged("report", &[]);
+        assert_eq!(merged[0].id, new_row.id);
+        assert!(providers
+            .settings
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap()
+            .file_pick_for("report")
+            .is_some());
+
+        {
+            let settings = providers.settings.as_ref().unwrap();
+            settings.write().unwrap().clear_query_history();
+        }
+        let after_clear = providers.merged("report", &[]);
+        assert_eq!(after_clear[0].id, new_row.id);
+        assert_eq!(after_clear[1].id, old_row.id);
     }
 }
