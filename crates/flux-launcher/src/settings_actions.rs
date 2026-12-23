@@ -524,6 +524,7 @@ mod tests {
             query_history: Rc::new(RefCell::new(Vec::new())),
             stats_usage: signal(String::new()),
             stats_top: signal(String::new()),
+            recent_searches: signal(String::new()),
             clear_history_confirm: signal(false),
             history_cursor: signal(None::<usize>),
             priorities: signal(stored.priority_entries.clone()),

@@ -60,6 +60,22 @@ pub(crate) fn top_launches_block(launches: &HashMap<String, LaunchCount>) -> Str
         .join("\n")
 }
 
+/// Recent committed queries, newest first. Used only inside the app on the
+/// Stats tab; never included in Share stats.
+pub(crate) fn recent_searches_block(history_oldest_first: &[String]) -> String {
+    if history_oldest_first.is_empty() {
+        return String::from("No searches yet.");
+    }
+    history_oldest_first
+        .iter()
+        .rev()
+        .take(flux_core::MAX_QUERY_HISTORY)
+        .enumerate()
+        .map(|(index, query)| format!("{}. {query}", index + 1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Share text for social media. Aggregates only: committed query contents
 /// may contain file names or paths, so they are never shared implicitly.
 /// (The share *card* does list top queries, but only because the user
@@ -69,9 +85,9 @@ pub(crate) fn share_stats_text(total: u64) -> String {
 }
 
 /// Clear remembered queries and launch counts, then refresh the Stats
-/// display. Shared by the clear-confirm dialog (both the Stats and the
-/// General tab route through it). Disk save stays with the caller so unit
-/// tests never touch the real settings file.
+/// display. Shared by the clear-confirm dialog; Clear history lives on the
+/// Stats tab. Disk save stays with the caller so unit tests never touch the
+/// real settings file.
 pub(crate) fn clear_history_state(
     settings: &Arc<RwLock<Settings>>,
     history: &Rc<RefCell<Vec<String>>>,
@@ -108,6 +124,7 @@ pub(crate) fn build_stats_tab(ui: &SettingsUi) -> Element {
     let settings_tab = ui.settings_tab;
     let usage = ui.stats_usage;
     let top = ui.stats_top;
+    let recent_searches = ui.recent_searches;
     let clear_confirm = ui.clear_history_confirm;
     let settings_for_share = Arc::clone(&ui.shared_settings);
     Element::scroll()
@@ -133,7 +150,7 @@ pub(crate) fn build_stats_tab(ui: &SettingsUi) -> Element {
                             vec![
                                 Element::setting_row_desc(
                                     "History and counters",
-                                    "Forget remembered queries and top counts",
+                                    "Forget remembered queries, selections and usage ranking",
                                     Element::button("Clear history").small().on_click(move |_| {
                                         clear_confirm.set(true);
                                     }),
@@ -174,6 +191,13 @@ pub(crate) fn build_stats_tab(ui: &SettingsUi) -> Element {
                                     }),
                                 ),
                             ],
+                        ))
+                        .child(settings_group(
+                            "Recent searches",
+                            vec![Element::label_signal(recent_searches)
+                                .font_size(13.0)
+                                .width_match()
+                                .max_lines(32)],
                         )),
                 )
                 .child(settings_scroll_gutter()),
@@ -578,6 +602,20 @@ mod tests {
     }
 
     #[test]
+    fn recent_searches_block_is_newest_first_and_handles_empty() {
+        assert_eq!(recent_searches_block(&[]), "No searches yet.");
+        let history = vec![
+            String::from("first"),
+            String::from("second"),
+            String::from("third"),
+        ];
+        assert_eq!(
+            recent_searches_block(&history),
+            "1. third\n2. second\n3. first"
+        );
+    }
+
+    #[test]
     fn share_stats_text_carries_total_but_no_query_contents() {
         let text = share_stats_text(128);
         assert!(text.contains("128"));
@@ -658,6 +696,8 @@ mod tests {
             let mut guard = settings.write().unwrap();
             guard.record_query("steam");
             guard.record_launch("application:steam", "Steam");
+            guard.remember_history_selection("steam", "application:steam");
+            guard.remember_file_pick("report", r"file:C:\Old\a.txt", r"C:\Old\a.txt", 10);
         }
         let history = Rc::new(RefCell::new(vec![String::from("steam")]));
         let cursor = signal(Some(3_usize));
@@ -669,6 +709,9 @@ mod tests {
         assert!(settings.read().unwrap().query_history.is_empty());
         assert!(settings.read().unwrap().launch_counts.is_empty());
         assert!(settings.read().unwrap().history_selections.is_empty());
+        assert!(settings.read().unwrap().history_selection_times.is_empty());
+        assert!(settings.read().unwrap().query_file_picks.is_empty());
+        assert_eq!(settings.read().unwrap().prioritize_frequent_files, false);
         assert_eq!(
             usage.get(),
             "No committed searches yet. Run a search to see stats here."

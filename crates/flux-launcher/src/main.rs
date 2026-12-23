@@ -170,6 +170,9 @@ fn main() {
         settings_stats::stats_texts(&settings.launch_counts, settings.total_queries_committed);
     let stats_usage = signal(stats_usage_text);
     let stats_top = signal(stats_top_text);
+    let recent_searches = signal(settings_stats::recent_searches_block(
+        &settings.query_history,
+    ));
     let show_results = signal(false);
     let activation_key = signal(settings.activation_hotkey.key.clone());
     let activation_display = signal(hotkeys::display_config(&settings.activation_hotkey));
@@ -304,6 +307,7 @@ fn main() {
         Rc::clone(&action_window_slot),
         show_results,
         Rc::clone(&provider_results),
+        recent_searches,
     );
 
     let everything_install_prompt = ui_dialogs::build_everything_install_prompt(
@@ -595,6 +599,7 @@ fn main() {
         show_results,
         launcher_width,
         launcher_height,
+        recent_searches,
     );
 
     let tray = tray_menu::build_tray(
@@ -630,6 +635,7 @@ fn main() {
         query_history: Rc::clone(&query_history),
         stats_usage,
         stats_top,
+        recent_searches,
         clear_history_confirm,
         history_cursor,
         priorities,

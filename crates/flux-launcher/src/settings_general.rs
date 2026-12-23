@@ -12,7 +12,6 @@ pub(crate) fn build_general_tab(ui: &SettingsUi) -> Element {
     let game_mode_enabled = ui.game_mode_hotkey_enabled;
     let game_mode_recording = ui.game_mode_recording;
     let game_mode_handle = ui.game_mode_handle.clone();
-    let clear_history_confirm = ui.clear_history_confirm;
     let update_available = ui.update_available;
     let update_installing = ui.update_installing;
     let ui_for_check = ui.clone();
@@ -242,18 +241,6 @@ pub(crate) fn build_general_tab(ui: &SettingsUi) -> Element {
                                             }),
                                     ),
                             ],
-                        ))
-                        .child(settings_group(
-                            "History",
-                            vec![Element::setting_row_desc(
-                                "Query history",
-                                "Ctrl+H recalls committed searches",
-                                Element::button("Clear history")
-                                    .small()
-                                    .on_click(move |_| {
-                                        clear_history_confirm.set(true);
-                                    }),
-                            )],
                         )),
                 )
                 .child(settings_scroll_gutter()),

@@ -89,6 +89,7 @@ pub(crate) fn build_result_list(
     window_size_slot: Rc<RefCell<Option<WindowSizeHandle>>>,
     show_results: Signal<bool>,
     providers: Rc<RefCell<super::provider_snapshot::ProviderResults>>,
+    recent_searches: Signal<String>,
 ) -> Element {
     let result_list_body = Element::host_signal(result_source, move |result| {
         result_row(
@@ -116,6 +117,7 @@ pub(crate) fn build_result_list(
             settings_visible,
             Rc::clone(&window_size_slot),
             Rc::clone(&providers),
+            recent_searches,
         )
     })
     .width_match()

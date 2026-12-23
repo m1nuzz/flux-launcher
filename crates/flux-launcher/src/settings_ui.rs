@@ -21,6 +21,7 @@ pub(crate) struct SettingsUi {
     pub(crate) query_history: Rc<RefCell<Vec<String>>>,
     pub(crate) stats_usage: Signal<String>,
     pub(crate) stats_top: Signal<String>,
+    pub(crate) recent_searches: Signal<String>,
     pub(crate) clear_history_confirm: Signal<bool>,
     pub(crate) history_cursor: Signal<Option<usize>>,
     pub(crate) priorities: Signal<Vec<PriorityEntry>>,

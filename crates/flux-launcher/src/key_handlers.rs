@@ -81,6 +81,7 @@ pub(crate) fn register_key_handlers(
     show_results: Signal<bool>,
     launcher_width: Signal<u16>,
     launcher_height: Signal<u16>,
+    recent_searches: Signal<String>,
 ) -> App {
     let activation_handle_for_recorder = activation_handle.clone();
     let activation_recording_for_keys = activation_recording;
@@ -322,6 +323,7 @@ pub(crate) fn register_key_handlers(
                         &selected_id_for_keys.get(),
                         stats_usage_for_keys,
                         stats_top_for_keys,
+                        recent_searches,
                     );
                     return true;
                 }
@@ -349,6 +351,7 @@ pub(crate) fn register_key_handlers(
                         &selected_id_for_keys.get(),
                         stats_usage_for_keys,
                         stats_top_for_keys,
+                        recent_searches,
                     );
                     return true;
                 }
@@ -522,6 +525,7 @@ pub(crate) fn register_key_handlers(
                 &selected_id_for_keys.get(),
                 stats_usage_for_keys,
                 stats_top_for_keys,
+                recent_searches,
             );
             if let Some(result) = selected_result(
                 &current_results,
@@ -601,6 +605,7 @@ pub(crate) fn register_key_handlers(
                         &selected_id_for_keys.get(),
                         stats_usage_for_keys,
                         stats_top_for_keys,
+                        recent_searches,
                     );
                     if let Some(result) = selected_result(
                         &current_results,
@@ -677,6 +682,7 @@ pub(crate) fn register_key_handlers(
                 &selected_id_for_keys.get(),
                 stats_usage_for_keys,
                 stats_top_for_keys,
+                recent_searches,
             );
             if let Some(result) = selected_result(
                 &current_results,
@@ -787,6 +793,7 @@ pub(crate) fn register_key_handlers(
                     &selected_id_for_keys.get(),
                     stats_usage_for_keys,
                     stats_top_for_keys,
+                    recent_searches,
                 );
                 if let Some(result) = selected_result(
                     &current_results,

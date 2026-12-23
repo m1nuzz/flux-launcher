@@ -23,6 +23,7 @@ pub(crate) fn record_query_history(
     selected_id: &str,
     stats_usage: Signal<String>,
     stats_top: Signal<String>,
+    recent_searches: Signal<String>,
 ) {
     let Ok(mut settings_guard) = settings.write() else {
         return;
@@ -35,7 +36,9 @@ pub(crate) fn record_query_history(
     *history.borrow_mut() = settings_guard.query_history.clone();
     let total = settings_guard.total_queries_committed;
     let counts = settings_guard.launch_counts.clone();
+    let recent_text = super::settings_stats::recent_searches_block(&settings_guard.query_history);
     drop(settings_guard);
+    recent_searches.set(recent_text);
     super::settings_stats::refresh_stats_texts(&counts, total, stats_usage, stats_top);
     // Keep Enter→hide free of synchronous filesystem I/O.
     save_settings_async(settings);

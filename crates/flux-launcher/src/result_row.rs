@@ -84,6 +84,7 @@ pub(crate) fn result_row(
     settings_visible: Signal<bool>,
     window_size_slot: Rc<RefCell<Option<WindowSizeHandle>>>,
     providers: Rc<RefCell<ProviderResults>>,
+    recent_searches: Signal<String>,
 ) -> Element {
     let result_for_actions = result.clone();
     let id = result.id;
@@ -215,6 +216,7 @@ pub(crate) fn result_row(
                 &id,
                 stats_usage,
                 stats_top,
+                recent_searches,
             );
             selected_id.set(id.clone());
             selection_touched.set(true);
