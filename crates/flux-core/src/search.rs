@@ -107,6 +107,48 @@ impl<'a> RankingContext<'a> {
     }
 }
 
+/// Query-side inputs that stay the same for every row of one ranking pass.
+///
+/// Normalizing the query, parsing its path form and looking up the remembered
+/// picks used to run once per row; a 64-row page repeated that work 64 times.
+/// [`rank_results_with_context`] prepares it once and every row reads it.
+pub(crate) struct PreparedRankQuery<'a> {
+    normalized: String,
+    path_query: Option<String>,
+    remembered_application: Option<&'a str>,
+    remembered_file: Option<&'a str>,
+}
+
+impl<'a> PreparedRankQuery<'a> {
+    pub(crate) fn new(query: &str, context: &RankingContext<'a>) -> Self {
+        let normalized = normalize(query);
+        let path_query = path_query_text(&normalized);
+        let picks_active = !normalized.is_empty() && context.remember_query_picks;
+        let remembered_application = if picks_active {
+            context
+                .history_selections
+                .and_then(|selections| selections.get(&normalized))
+                .map(String::as_str)
+        } else {
+            None
+        };
+        let remembered_file = if picks_active {
+            context
+                .file_picks
+                .and_then(|picks| picks.get(&normalized))
+                .map(|pick| pick.id.as_str())
+        } else {
+            None
+        };
+        Self {
+            normalized,
+            path_query,
+            remembered_application,
+            remembered_file,
+        }
+    }
+}
+
 impl SearchResult {
     pub fn file(path: String, title: String, subtitle: String) -> Self {
         let is_application = is_application_path(&path);
@@ -164,28 +206,40 @@ impl SearchResult {
     }
 
     pub(crate) fn priority_relevance(&self, query: &str, context: &RankingContext<'_>) -> RankKey {
-        let query = normalize(query);
+        let prepared = PreparedRankQuery::new(query, context);
+        self.priority_relevance_prepared(&prepared, context)
+    }
+
+    pub(crate) fn priority_relevance_prepared(
+        &self,
+        prepared: &PreparedRankQuery<'_>,
+        context: &RankingContext<'_>,
+    ) -> RankKey {
+        let query = &prepared.normalized;
         let title = normalize(&self.title);
         let subtitle = normalize(&self.subtitle);
         // Compared against the full path rather than the leaf: `C:\Tools\cmd` names
         // a place, and the folder itself has to win over its own contents no matter
         // which provider listed it. A query that is not a path leaves every row at
         // the same tier, so nothing else on screen reorders.
-        let path_tier = path_query_text(&query).map_or(NO_PATH_MATCH, |path_query| {
-            path_match_tier(self.target.as_deref().unwrap_or_default(), &path_query)
-        });
+        let path_tier = prepared
+            .path_query
+            .as_deref()
+            .map_or(NO_PATH_MATCH, |path_query| {
+                path_match_tier(self.target.as_deref().unwrap_or_default(), path_query)
+            });
         let (provider_tier, title_tier) = match self.source {
-            ResultSource::ApplicationCatalog => (0, match_app_title(&title, &query)),
-            ResultSource::BuiltIn => (1, match_app_title(&title, &query)),
-            ResultSource::Plugin => (2, match_app_title(&title, &query)),
+            ResultSource::ApplicationCatalog => (0, match_app_title(&title, query)),
+            ResultSource::BuiltIn => (1, match_app_title(&title, query)),
+            ResultSource::Plugin => (2, match_app_title(&title, query)),
             ResultSource::Everything | ResultSource::FileSystem => match self.kind {
-                ResultKind::Application => (3, match_app_title(&title, &query)),
+                ResultKind::Application => (3, match_app_title(&title, query)),
                 ResultKind::Command | ResultKind::Placeholder | ResultKind::File => {
-                    (4, match_file_title(&title, &query))
+                    (4, match_file_title(&title, query))
                 }
             },
         };
-        let subtitle_match = if !query.is_empty() && subtitle.contains(&query) {
+        let subtitle_match = if !query.is_empty() && subtitle.contains(query.as_str()) {
             0
         } else {
             1
@@ -213,17 +267,9 @@ impl SearchResult {
         let preferred = if query.is_empty() || !context.remember_query_picks {
             1
         } else if is_application {
-            let chosen = context
-                .history_selections
-                .and_then(|selections| selections.get(&query))
-                .is_some_and(|id| id == &self.id);
-            u8::from(!chosen)
+            u8::from(prepared.remembered_application != Some(self.id.as_str()))
         } else if is_file {
-            let chosen = context
-                .file_picks
-                .and_then(|picks| picks.get(&query))
-                .is_some_and(|pick| pick.id == self.id);
-            u8::from(!chosen)
+            u8::from(prepared.remembered_file != Some(self.id.as_str()))
         } else {
             1
         };

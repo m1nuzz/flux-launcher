@@ -341,18 +341,22 @@ fn collect_history_files(
             }
         }
     }
-    for (id, entry) in &settings.launch_counts {
-        if !id.starts_with("file:") {
-            continue;
-        }
-        let Some(target) = entry.target.as_deref() else {
-            continue;
-        };
-        let is_app_path = is_application_path(target);
-        if (is_app_path && settings.prioritize_frequent_apps)
-            || (!is_app_path && settings.prioritize_frequent_files)
-        {
-            push(target);
+    // Both frequency switches off means no launch-count entry can inject a row:
+    // skip the whole scan instead of classifying every stored target.
+    if settings.prioritize_frequent_apps || settings.prioritize_frequent_files {
+        for (id, entry) in &settings.launch_counts {
+            if !id.starts_with("file:") {
+                continue;
+            }
+            let Some(target) = entry.target.as_deref() else {
+                continue;
+            };
+            let is_app_path = is_application_path(target);
+            if (is_app_path && settings.prioritize_frequent_apps)
+                || (!is_app_path && settings.prioritize_frequent_files)
+            {
+                push(target);
+            }
         }
     }
     let mut seen_paths = HashSet::new();
@@ -2145,5 +2149,66 @@ mod tests {
         let after_clear = providers.merged("report", &[]);
         assert_eq!(after_clear[0].id, new_row.id);
         assert_eq!(after_clear[1].id, old_row.id);
+    }
+
+    /// Manual regression guard for the merge hot path at maximum counters.
+    /// Run with `cargo test -p flux-launcher --release -- --ignored --nocapture bench_merged`.
+    #[test]
+    #[ignore]
+    fn bench_merged_max_counters() {
+        use std::time::Instant;
+
+        let now = now_unix();
+        let targets = (0..1024)
+            .map(|index| format!(r"C:\Bench\tool-{index:03}.cmd"))
+            .collect::<Vec<_>>();
+        let target_refs = targets.iter().map(String::as_str).collect::<Vec<_>>();
+        let everything = (0..16)
+            .map(|index| everything_file(&format!(r"C:\New\backup-{index:02}.txt")))
+            .collect::<Vec<_>>();
+        let mut base = Settings::default();
+        for target in &targets {
+            for _ in 0..2 {
+                base.record_launch_at(
+                    &format!("file:{target}"),
+                    target.rsplit('\\').next().unwrap_or(target),
+                    Some(target),
+                    now,
+                );
+            }
+        }
+        let iterations = 200;
+        for (label, settings) in [
+            (
+                "all-off",
+                Settings {
+                    prioritize_frequent_apps: false,
+                    prioritize_frequent_files: false,
+                    remember_query_picks: false,
+                    ..base.clone()
+                },
+            ),
+            (
+                "all-on",
+                Settings {
+                    prioritize_frequent_apps: true,
+                    prioritize_frequent_files: true,
+                    remember_query_picks: true,
+                    ..base
+                },
+            ),
+        ] {
+            let providers = providers_with_history(settings, &target_refs, everything.clone());
+            let start = Instant::now();
+            for _ in 0..iterations {
+                let merged = providers.merged("backup", &[]);
+                std::hint::black_box(merged.len());
+            }
+            println!(
+                "bench_merged_max_counters {label}: {:.1} us/query ({} iterations)",
+                start.elapsed().as_secs_f64() * 1_000_000.0 / iterations as f64,
+                iterations
+            );
+        }
     }
 }

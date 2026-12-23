@@ -153,7 +153,9 @@ pub fn now_unix() -> u64 {
 /// A score without a recorded timestamp is returned unchanged so legacy
 /// records are handled by the migration in `Settings::normalize_at`.
 pub fn decayed_score(score: u64, last_used_unix: u64, now_unix: u64) -> u64 {
-    if score == 0 || last_used_unix == 0 {
+    if score == 0 || last_used_unix == 0 || now_unix <= last_used_unix {
+        // No time has passed (or the clock went backwards): the stored score is
+        // already the current one, and the powf is skipped on the ranking path.
         return score;
     }
     let days = now_unix.saturating_sub(last_used_unix) as f64 / 86_400.0;
