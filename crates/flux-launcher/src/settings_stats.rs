@@ -78,8 +78,8 @@ pub(crate) fn recent_searches_block(history_oldest_first: &[String]) -> String {
 
 /// Share text for social media. Aggregates only: committed query contents
 /// may contain file names or paths, so they are never shared implicitly.
-/// (The share *card* does list top queries, but only because the user
-/// explicitly asked for it when pressing Share.)
+/// (The share *card* does list top opened result titles, again only because
+/// the user explicitly asked for it when pressing Share.)
 pub(crate) fn share_stats_text(total: u64) -> String {
     format!("My Flux Launcher stats: {total} queries run. https://github.com/m1nuzz/flux-launcher")
 }
