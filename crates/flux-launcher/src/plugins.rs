@@ -42,9 +42,13 @@ pub enum PluginAction {
 
 /// Whether running this plugin action actually opens or runs something, so
 /// it counts toward usage ranking. Copying text must stay out, or repeated
-/// calculator answers would silently inflate frecency.
+/// calculator answers would silently inflate frecency. Exhaustive on
+/// purpose: a new action variant must decide explicitly.
 pub(crate) fn plugin_action_opens(action: &PluginAction) -> bool {
-    !matches!(action, PluginAction::CopyText(_))
+    match action {
+        PluginAction::Flow(_) | PluginAction::OpenUrl(_) | PluginAction::OpenPath(_) => true,
+        PluginAction::CopyText(_) => false,
+    }
 }
 
 #[derive(Clone, Debug)]
