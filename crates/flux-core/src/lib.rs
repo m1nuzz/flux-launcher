@@ -19,11 +19,11 @@ pub use game_mode::{
     WindowClass,
 };
 pub use paths::{normalize_result_id, strip_verbatim_prefix};
-pub use search::{ResultKind, ResultSource, SearchResult};
+pub use search::{RankKey, RankingContext, ResultKind, ResultSource, SearchResult};
 pub use search_match::{
     candidate_keys, is_application_path, matches_search_text, normalized_path_key, path_match_tier,
-    path_query_body, path_query_text, rank_results, rank_results_with_priorities, CandidateKeys,
-    PreparedQuery,
+    path_query_body, path_query_text, rank_results, rank_results_with_context,
+    rank_results_with_priorities, CandidateKeys, PreparedQuery,
 };
 pub use search_model::{history_results, SearchModel};
 pub use settings::{
