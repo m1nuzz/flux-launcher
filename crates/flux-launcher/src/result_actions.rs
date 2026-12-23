@@ -18,7 +18,7 @@ use windui::core::ClipboardProvider;
 use windui::signal::Signal;
 
 use super::launch;
-use super::plugins::{execute_async, PluginAction};
+use super::plugins::{execute_async, plugin_action_opens, PluginAction};
 
 /// Arms a Recycle Bin empty confirmation. Returns true only on the false->true edge:
 /// a second Enter or click while a confirmation is already in flight is a no-op, so
@@ -49,6 +49,22 @@ pub(crate) struct ActionItem {
     pub(crate) id: String,
     pub(crate) label: String,
     pub(crate) kind: ActionKind,
+}
+
+/// Whether executing this action actually opens or runs the result, so it
+/// deserves a launch count. Copy actions and priority assignment must stay
+/// out, or repeated copying would silently inflate usage ranking. Plugin
+/// opens (web results, plugin paths, flow invocations) count the same way
+/// plain Enter on the row does; plugin text copies do not.
+pub(crate) fn action_opens_result(kind: &ActionKind) -> bool {
+    match kind {
+        ActionKind::Open | ActionKind::RunAsAdmin | ActionKind::OpenLocation => true,
+        ActionKind::RunPlugin(action) => plugin_action_opens(action),
+        ActionKind::CopyFile
+        | ActionKind::CopyFolderPath
+        | ActionKind::CopyName
+        | ActionKind::SetPriority => false,
+    }
 }
 
 fn plugin_action_label(action: &PluginAction) -> &'static str {
@@ -82,10 +98,15 @@ pub(crate) fn actions_for_result(
         return actions;
     }
     if result.target.is_some() {
-        if matches!(result.kind, ResultKind::Application) {
+        if matches!(result.kind, ResultKind::Application | ResultKind::File) {
+            let label = if matches!(result.kind, ResultKind::Application) {
+                "Set as priority (move to top)"
+            } else {
+                "Set as priority (top of files)"
+            };
             actions.push(ActionItem {
                 id: format!("{}:set-priority", result.id),
-                label: String::from("Set as priority (move to top)"),
+                label: String::from(label),
                 kind: ActionKind::SetPriority,
             });
         }
@@ -157,11 +178,22 @@ pub(crate) fn quoted_result_path(result: &SearchResult) -> Option<String> {
     Some(format!("\"{target}\""))
 }
 
+/// Copy actions write the real clipboard. Under `cfg(test)` the headless
+/// handler tests only need `executed == true`, so every clipboard write is
+/// inert and a unit test run can never clobber the user's clipboard — the
+/// same contract as the inert async settings save while tests run.
+pub(crate) fn clipboard_test_mode() -> bool {
+    cfg!(test)
+}
+
 #[cfg(windows)]
 pub(crate) fn copy_result_file(result: &SearchResult) -> bool {
     let Some(path) = result.target.as_deref() else {
         return false;
     };
+    if clipboard_test_mode() {
+        return true;
+    }
     let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
     let header = std::mem::size_of::<DROPFILES>();
     let bytes = header + path.len() * 2 + 2;
@@ -204,6 +236,9 @@ pub(crate) fn copy_result_path(result: &SearchResult) -> bool {
     let Some(path) = quoted_result_path(result) else {
         return false;
     };
+    if clipboard_test_mode() {
+        return true;
+    }
     windui::platform::Clipboard.set_text(&path);
     true
 }
@@ -234,6 +269,9 @@ pub(crate) fn execute_result_action(result: &SearchResult, action: &ActionKind) 
         ActionKind::CopyFile => copy_result_file(result),
         ActionKind::CopyFolderPath => copy_result_path(result),
         ActionKind::CopyName => {
+            if clipboard_test_mode() {
+                return true;
+            }
             windui::platform::Clipboard.set_text(&result.title);
             true
         }
@@ -329,5 +367,62 @@ mod tests {
         assert!(flag.get());
         flag.set(false);
         assert!(arm_recycle_confirmation(&flag));
+    }
+
+    #[test]
+    fn file_results_offer_top_of_files_priority_and_system_rows_do_not() {
+        let file = SearchResult::file(
+            String::from(r"C:\Notes\plan.txt"),
+            String::from("plan.txt"),
+            String::from(r"C:\Notes"),
+        );
+        let folder = SearchResult::from_existing_path(r"C:\Notes\Projects");
+        let actions = actions_for_result(&file, &std::collections::HashMap::new());
+        assert_eq!(actions[0].label, "Set as priority (top of files)");
+        assert!(matches!(actions[0].kind, ActionKind::SetPriority));
+        let folder_actions = actions_for_result(&folder, &std::collections::HashMap::new());
+        assert_eq!(folder_actions[0].label, "Set as priority (top of files)");
+
+        let placeholder = SearchResult {
+            id: String::from("calc"),
+            title: String::from("= 1"),
+            subtitle: String::new(),
+            kind: ResultKind::Placeholder,
+            source: ResultSource::Plugin,
+            target: None,
+        };
+        assert!(
+            !actions_for_result(&placeholder, &std::collections::HashMap::new())
+                .iter()
+                .any(|action| matches!(action.kind, ActionKind::SetPriority))
+        );
+    }
+
+    #[test]
+    fn copy_actions_do_not_reach_launch_counts() {
+        let opens = [
+            ActionKind::Open,
+            ActionKind::RunAsAdmin,
+            ActionKind::OpenLocation,
+            ActionKind::RunPlugin(PluginAction::OpenUrl(String::from("https://example.com"))),
+            ActionKind::RunPlugin(PluginAction::OpenPath(String::from(r"C:\Tool\tool.exe"))),
+        ];
+        for kind in &opens {
+            assert!(action_opens_result(kind), "{kind:?} must count as a launch");
+        }
+
+        let copies = [
+            ActionKind::CopyFile,
+            ActionKind::CopyFolderPath,
+            ActionKind::CopyName,
+            ActionKind::SetPriority,
+            ActionKind::RunPlugin(PluginAction::CopyText(String::from("2"))),
+        ];
+        for kind in &copies {
+            assert!(
+                !action_opens_result(kind),
+                "{kind:?} must not count as a launch"
+            );
+        }
     }
 }

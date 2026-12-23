@@ -22,6 +22,9 @@ d2d = []
 # SVG 内嵌文字渲染（默认关）：开 resvg 文字栈 + 系统字体加载。代价是依赖体积增大、首次解码
 # SVG 时扫描系统字体——纯图标场景无需开启，需要时 `--features svg-text` 显式启用。
 svg-text = ["svg", "resvg/text", "resvg/system-fonts"]
+# 宿主 crate 的单元测试用来无窗口驱动真实键盘路由（take_key_handler_for_test）。
+# 只应出现在 dev-dependencies 中；正常构建不编译这些入口。
+test-util = []
 
 # 跨平台依赖（所有目标平台共用）。
 [dependencies]

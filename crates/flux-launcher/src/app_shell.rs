@@ -77,6 +77,7 @@ pub(crate) fn run_launcher(
     shared_settings: Arc<RwLock<Settings>>,
     selection_color: Signal<Color>,
     theme: ThemeHandle,
+    path_cache: super::path_cache::PathCache,
 ) {
     let mut app = if startup_launch {
         app.start_hidden()
@@ -179,12 +180,14 @@ pub(crate) fn run_launcher(
             let size_for_show = window_size.clone();
             let theme_for_show = theme.clone();
             let show_generation = settings_show_generation;
+            let path_cache_for_show = path_cache;
             move || {
                 cursor_visibility_for_show.show();
                 // The interval timers stop while hidden, so the tick cannot see a
                 // hide; this generation tells it the next show is a fresh one.
                 show_generation.set(show_generation.get().wrapping_add(1));
                 if let Ok(settings) = settings.read() {
+                    path_cache_for_show.request_refresh_force(&settings);
                     // Runs after .theme(), so the handle keeps the effective
                     // accent instead of being reset to the theme default.
                     super::theme_text::push_selection_appearance(

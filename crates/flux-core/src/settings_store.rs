@@ -133,6 +133,7 @@ mod tests {
             launcher_width: 640,
             launcher_height: 520,
             clear_query_on_activation: false,
+            prioritize_frequent_files: true,
             start_with_windows: false,
             auto_enable_everything: false,
             everything_install_prompt_seen: true,
@@ -151,6 +152,18 @@ mod tests {
                 String::from("steam"),
                 String::from("application:steam"),
             )]),
+            history_selection_times: std::collections::HashMap::from([(
+                String::from("steam"),
+                1_700_000_100,
+            )]),
+            query_file_picks: std::collections::HashMap::from([(
+                String::from("report"),
+                crate::settings::FilePick {
+                    id: String::from(r"file:C:\Reports\old.txt"),
+                    target: String::from(r"C:\Reports\old.txt"),
+                    updated_unix: 1_700_000_200,
+                },
+            )]),
             priority_entries: vec![PriorityEntry {
                 id: String::from("application:steam"),
                 title: String::from("Steam"),
@@ -162,6 +175,9 @@ mod tests {
                 crate::settings::LaunchCount {
                     title: String::from("Steam"),
                     count: 7,
+                    target: Some(String::from("C:/Steam.lnk")),
+                    last_used_unix: 1_700_000_000,
+                    frecency_score: 7_000,
                 },
             )]),
         };

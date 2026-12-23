@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use flux_core::{ResultKind, ResultSource, SearchResult};
+use flux_core::{strip_verbatim_prefix, ResultKind, ResultSource, SearchResult};
 
 use super::app_scan::{expand_percent_variables, is_executable_target, resolve_shell_link_target};
 use super::applications::normalize;
@@ -204,7 +204,7 @@ fn normalize_windows_path(value: &str) -> String {
     let normalized = normalized.trim_end_matches('\\').to_owned();
     #[cfg(windows)]
     let normalized = std::fs::canonicalize(&normalized)
-        .map(|path| path.to_string_lossy().replace('/', "\\"))
+        .map(|path| strip_verbatim_prefix(&path.to_string_lossy().replace('/', "\\")))
         .unwrap_or(normalized);
     normalize(&normalized)
 }
@@ -353,5 +353,26 @@ mod tests {
 
         let merged = merge_catalog_candidates(vec![first, second]);
         assert_eq!(merged.len(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_ids_strip_the_windows_verbatim_prefix() {
+        let directory =
+            std::env::temp_dir().join(format!("flux-identity-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("Sample Tool.cmd");
+        std::fs::write(&file, "@echo off").unwrap();
+        let target = file.to_string_lossy().into_owned();
+
+        let key = canonical_target_key(&target).unwrap();
+        let id = canonical_application_id(&target).unwrap();
+
+        assert!(!key.contains(r"\\?\"), "key kept verbatim prefix: {key}");
+        assert!(!id.contains(r"\\?\"), "id kept verbatim prefix: {id}");
+        assert!(id.starts_with("application:target:"));
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

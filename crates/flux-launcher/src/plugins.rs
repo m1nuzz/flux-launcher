@@ -40,6 +40,17 @@ pub enum PluginAction {
     CopyText(String),
 }
 
+/// Whether running this plugin action actually opens or runs something, so
+/// it counts toward usage ranking. Copying text must stay out, or repeated
+/// calculator answers would silently inflate frecency. Exhaustive on
+/// purpose: a new action variant must decide explicitly.
+pub(crate) fn plugin_action_opens(action: &PluginAction) -> bool {
+    match action {
+        PluginAction::Flow(_) | PluginAction::OpenUrl(_) | PluginAction::OpenPath(_) => true,
+        PluginAction::CopyText(_) => false,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PluginQueryResponse {
     pub sequence: u64,
@@ -166,7 +177,9 @@ pub fn execute_async(action: PluginAction) {
                 let _ = crate::launch::open_path(&path);
             }
             PluginAction::CopyText(text) => {
-                windui::platform::Clipboard.set_text(&text);
+                if !crate::result_actions::clipboard_test_mode() {
+                    windui::platform::Clipboard.set_text(&text);
+                }
             }
         })
         .expect("failed to create Flow plugin action thread");
@@ -472,5 +485,18 @@ mod tests {
             actions.get("builtin:calculator"),
             Some(PluginAction::CopyText(text)) if text == "2"
         ));
+    }
+
+    #[test]
+    fn copy_text_is_not_a_launch_but_url_and_path_openings_are() {
+        assert!(plugin_action_opens(&PluginAction::OpenUrl(String::from(
+            "https://example.com"
+        ))));
+        assert!(plugin_action_opens(&PluginAction::OpenPath(String::from(
+            r"C:\Tool\tool.exe"
+        ))));
+        assert!(!plugin_action_opens(&PluginAction::CopyText(String::from(
+            "2"
+        ))));
     }
 }

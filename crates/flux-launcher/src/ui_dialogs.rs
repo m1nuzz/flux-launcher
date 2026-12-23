@@ -102,6 +102,11 @@ pub(crate) fn build_clear_history_confirm(visible: Signal<bool>, ui: &SettingsUi
     let history_cursor_for_clear = ui.history_cursor;
     let usage_for_clear = ui.stats_usage;
     let top_for_clear = ui.stats_top;
+    let recent_searches_for_clear = ui.recent_searches;
+    let providers_for_clear = Rc::clone(&ui.providers);
+    let query_for_clear = ui.query;
+    let priorities_for_clear = ui.priorities;
+    let results_for_clear = ui.results;
     Element::dialog_glass_panel(
         visible,
         "Clear history",
@@ -111,7 +116,7 @@ pub(crate) fn build_clear_history_confirm(visible: Signal<bool>, ui: &SettingsUi
         },
         Element::col().spacing(10).child(
             Element::label(
-                "Forget all remembered queries and top-opened counts? This cannot be undone.",
+                "Forget all remembered queries, selected results, and usage history? This cannot be undone.",
             )
             .font_size(13.0)
             .fg(Color::rgba(245, 248, 255, 245)),
@@ -141,10 +146,18 @@ pub(crate) fn build_clear_history_confirm(visible: Signal<bool>, ui: &SettingsUi
                     ctx.toast_ok("Could not clear history");
                     return;
                 }
+                recent_searches_for_clear
+                    .set(super::settings_stats::recent_searches_block(&[]));
+                super::provider_snapshot::refresh_merged_results(
+                    &providers_for_clear,
+                    query_for_clear,
+                    priorities_for_clear,
+                    results_for_clear,
+                );
                 if let Ok(settings) = settings_for_clear.read() {
                     let _ = save_settings(&settings);
                 }
-                ctx.toast_ok("Query history cleared");
+                ctx.toast_ok("History cleared");
             }))
             .padding_edges(0, 0, 0, 12),
     )

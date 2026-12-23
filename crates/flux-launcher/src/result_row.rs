@@ -13,15 +13,16 @@ use windui::style::Style;
 
 use super::applications::resolve_bare_executable_path;
 use super::launcher_icons::bundled_icon_rgba;
-use super::plugins::{execute_async, PluginAction};
+use super::plugins::{execute_async, plugin_action_opens, PluginAction};
+use super::provider_snapshot::ProviderResults;
 use super::result_actions::{actions_for_result, arm_recycle_confirmation, ActionItem};
 use super::result_widgets::{ResultIconView, ResultRowAnchor};
 use super::ui_constants::{
     LAUNCHER_FONT_FAMILY, RESULT_ROW_HEIGHT, SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH,
 };
 use super::{
-    launch, record_launch, record_query_history, request_shell_icon, title_match_doc,
-    trace_result_icon_probe,
+    launch, record_file_pick_for_open, record_launch, record_query_history, request_shell_icon,
+    result_launch_target, title_match_doc, trace_result_icon_probe,
 };
 
 #[derive(Default)]
@@ -82,6 +83,8 @@ pub(crate) fn result_row(
     recycle_bin_confirmation: Signal<bool>,
     settings_visible: Signal<bool>,
     window_size_slot: Rc<RefCell<Option<WindowSizeHandle>>>,
+    providers: Rc<RefCell<ProviderResults>>,
+    recent_searches: Signal<String>,
 ) -> Element {
     let result_for_actions = result.clone();
     let id = result.id;
@@ -213,6 +216,7 @@ pub(crate) fn result_row(
                 &id,
                 stats_usage,
                 stats_top,
+                recent_searches,
             );
             selected_id.set(id.clone());
             selection_touched.set(true);
@@ -241,7 +245,29 @@ pub(crate) fn result_row(
                 ctx.hide_window();
                 return;
             }
-            record_launch(&settings, &id, &title, stats_top);
+            let baseline = providers.borrow().published_file_baseline.clone();
+            record_file_pick_for_open(
+                &settings,
+                &query.get(),
+                &result_for_actions,
+                history_mode.get(),
+                baseline.as_ref(),
+            );
+            // Only a click that really opens or runs something counts as a
+            // launch; copying text or a dead row must not feed ranking.
+            let records = target.is_some()
+                || plugin_actions
+                    .borrow()
+                    .get(&id)
+                    .is_some_and(plugin_action_opens);
+            record_launch(
+                &settings,
+                records,
+                &id,
+                &title,
+                result_launch_target(&result_for_actions),
+                stats_top,
+            );
             if let Some(target) = target.as_deref() {
                 launch::open_path_async(target);
                 ctx.hide_window();

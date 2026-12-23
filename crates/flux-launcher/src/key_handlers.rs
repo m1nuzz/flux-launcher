@@ -8,20 +8,23 @@ use windui::app::{App, CursorVisibilityHandle, HotkeyHandle, WindowOpHandle, Win
 use windui::event::{Key, KeyEvent};
 use windui::signal::Signal;
 
-use super::history_priorities::{record_launch, record_query_history, set_result_priority};
+use super::history_priorities::{
+    record_file_pick_for_open, record_launch, record_query_history, result_launch_target,
+    set_result_priority,
+};
 use super::hotkeys;
 use super::input_keys::{
     acts_on_the_selected_row, alt_key_is_down, is_history_key, is_run_as_admin_key,
     shift_key_is_down,
 };
 use super::launch;
-use super::plugins::PluginAction;
+use super::plugins::{plugin_action_opens, PluginAction};
 use super::provider_snapshot::{
     refresh_merged_results, reset_selection_after_edit, settle_results_for_query, ProviderResults,
 };
 use super::result_actions::{
-    actions_for_result, arm_recycle_confirmation, copy_result_file, copy_result_path,
-    execute_result_action, selected_result, ActionItem, ActionKind,
+    action_opens_result, actions_for_result, arm_recycle_confirmation, copy_result_file,
+    copy_result_path, execute_result_action, selected_result, ActionItem, ActionKind,
 };
 use super::theme_text::{
     history_cursor_step, list_cursor_step, recall_history_row, refresh_inline_completion,
@@ -78,6 +81,7 @@ pub(crate) fn register_key_handlers(
     show_results: Signal<bool>,
     launcher_width: Signal<u16>,
     launcher_height: Signal<u16>,
+    recent_searches: Signal<String>,
 ) -> App {
     let activation_handle_for_recorder = activation_handle.clone();
     let activation_recording_for_keys = activation_recording;
@@ -319,6 +323,7 @@ pub(crate) fn register_key_handlers(
                         &selected_id_for_keys.get(),
                         stats_usage_for_keys,
                         stats_top_for_keys,
+                        recent_searches,
                     );
                     return true;
                 }
@@ -346,6 +351,7 @@ pub(crate) fn register_key_handlers(
                         &selected_id_for_keys.get(),
                         stats_usage_for_keys,
                         stats_top_for_keys,
+                        recent_searches,
                     );
                     return true;
                 }
@@ -519,6 +525,7 @@ pub(crate) fn register_key_handlers(
                 &selected_id_for_keys.get(),
                 stats_usage_for_keys,
                 stats_top_for_keys,
+                recent_searches,
             );
             if let Some(result) = selected_result(
                 &current_results,
@@ -528,8 +535,10 @@ pub(crate) fn register_key_handlers(
                 if let Some(target) = result.target.as_deref() {
                     record_launch(
                         &settings_for_history_for_keys,
+                        true,
                         &result.id,
                         &result.title,
+                        result_launch_target(&result),
                         stats_top_for_keys,
                     );
                     let _ = launch::open_file_location(target);
@@ -597,6 +606,7 @@ pub(crate) fn register_key_handlers(
                         &selected_id_for_keys.get(),
                         stats_usage_for_keys,
                         stats_top_for_keys,
+                        recent_searches,
                     );
                     if let Some(result) = selected_result(
                         &current_results,
@@ -627,16 +637,30 @@ pub(crate) fn register_key_handlers(
                                 execute_result_action(&result, &action.kind)
                             };
                             if executed {
-                                // Priority assignment opens nothing; every other
-                                // executed action runs its result.
-                                if !matches!(action.kind, ActionKind::SetPriority) {
-                                    record_launch(
+                                // Priority assignment opens nothing. Only actions
+                                // that really open or run the result feed usage
+                                // ranking, so copying a name or path never
+                                // inflates frecency.
+                                if matches!(action.kind, ActionKind::Open | ActionKind::RunAsAdmin)
+                                {
+                                    let baseline =
+                                        providers_for_keys.borrow().published_file_baseline.clone();
+                                    record_file_pick_for_open(
                                         &settings_for_history_for_keys,
-                                        &result.id,
-                                        &result.title,
-                                        stats_top_for_keys,
+                                        &query,
+                                        &result,
+                                        history_mode_for_keys.get(),
+                                        baseline.as_ref(),
                                     );
                                 }
+                                record_launch(
+                                    &settings_for_history_for_keys,
+                                    action_opens_result(&action.kind),
+                                    &result.id,
+                                    &result.title,
+                                    result_launch_target(&result),
+                                    stats_top_for_keys,
+                                );
                                 window_op_for_keys.hide_window();
                             }
                         }
@@ -660,6 +684,7 @@ pub(crate) fn register_key_handlers(
                 &selected_id_for_keys.get(),
                 stats_usage_for_keys,
                 stats_top_for_keys,
+                recent_searches,
             );
             if let Some(result) = selected_result(
                 &current_results,
@@ -668,10 +693,20 @@ pub(crate) fn register_key_handlers(
             ) {
                 if let Some(target) = result.target.as_deref() {
                     if launch::run_as_admin(target) {
+                        let baseline = providers_for_keys.borrow().published_file_baseline.clone();
+                        record_file_pick_for_open(
+                            &settings_for_history_for_keys,
+                            &query,
+                            &result,
+                            history_mode_for_keys.get(),
+                            baseline.as_ref(),
+                        );
                         record_launch(
                             &settings_for_history_for_keys,
+                            true,
                             &result.id,
                             &result.title,
+                            result_launch_target(&result),
                             stats_top_for_keys,
                         );
                         window_op_for_keys.hide_window();
@@ -761,6 +796,7 @@ pub(crate) fn register_key_handlers(
                     &selected_id_for_keys.get(),
                     stats_usage_for_keys,
                     stats_top_for_keys,
+                    recent_searches,
                 );
                 if let Some(result) = selected_result(
                     &current_results,
@@ -789,17 +825,29 @@ pub(crate) fn register_key_handlers(
                     } else if result.id == "open-recycle-bin" {
                         record_launch(
                             &settings_for_history_for_keys,
+                            true,
                             &result.id,
                             &result.title,
+                            result_launch_target(&result),
                             stats_top_for_keys,
                         );
                         launch::open_recycle_bin_async();
                         window_op_for_keys.hide_window();
                     } else if let Some(target) = result.target.as_deref() {
+                        let baseline = providers_for_keys.borrow().published_file_baseline.clone();
+                        record_file_pick_for_open(
+                            &settings_for_history_for_keys,
+                            &query,
+                            &result,
+                            history_mode_for_keys.get(),
+                            baseline.as_ref(),
+                        );
                         record_launch(
                             &settings_for_history_for_keys,
+                            true,
                             &result.id,
                             &result.title,
+                            result_launch_target(&result),
                             stats_top_for_keys,
                         );
                         launch::open_path_async(target);
@@ -807,10 +855,13 @@ pub(crate) fn register_key_handlers(
                     } else if let Some(action) =
                         plugin_actions_for_keys.borrow().get(&result.id).cloned()
                     {
+                        // Copying a calculator answer is not a launch.
                         record_launch(
                             &settings_for_history_for_keys,
+                            plugin_action_opens(&action),
                             &result.id,
                             &result.title,
+                            result_launch_target(&result),
                             stats_top_for_keys,
                         );
                         plugins::execute_async(action);
@@ -822,4 +873,268 @@ pub(crate) fn register_key_handlers(
             _ => false,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flux_core::{ResultKind, ResultSource};
+    use windui::event::Hotkey;
+    use windui::signal::signal;
+
+    /// A registered key handler plus the signals a test needs to arrange the
+    /// launcher state before pressing keys. Everything runs headless: the
+    /// handler closure only touches op queues, never a native window.
+    struct HandlerHarness {
+        handler: Box<dyn FnMut(KeyEvent) -> bool>,
+        settings: Arc<RwLock<Settings>>,
+        query: Signal<String>,
+        results: Signal<Vec<SearchResult>>,
+        selected_id: Signal<String>,
+        action_mode: Signal<bool>,
+        action_items: Signal<Vec<ActionItem>>,
+        priorities: Signal<Vec<PriorityEntry>>,
+        providers: Rc<RefCell<ProviderResults>>,
+        plugin_actions: Rc<RefCell<HashMap<String, PluginAction>>>,
+        stats_top: Signal<String>,
+    }
+
+    fn press(handler: &mut Box<dyn FnMut(KeyEvent) -> bool>, key: Key) -> bool {
+        handler(KeyEvent {
+            key,
+            pressed: true,
+            shift: false,
+            ctrl: false,
+        })
+    }
+
+    fn application_row(id: &str, title: &str, target: &str) -> SearchResult {
+        SearchResult {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            subtitle: String::from("Application"),
+            kind: ResultKind::Application,
+            source: ResultSource::ApplicationCatalog,
+            target: Some(target.to_owned()),
+        }
+    }
+
+    fn harness() -> HandlerHarness {
+        let mut app = App::new("flux-key-handler-test", 420, 420);
+        let activation_handle = app.hotkey_handle(Hotkey::new(Key::Char('F')).ctrl().alt(), |_| {});
+        let game_mode_handle = app.hotkey_handle(Hotkey::new(Key::Char('G')).ctrl().alt(), |_| {});
+        let window_op = app.window_op_handle();
+        let cursor_visibility = app.cursor_visibility_handle();
+        let window_size = app.window_size_handle();
+
+        let activation_recording = signal(false);
+        let activation_display = signal(String::new());
+        let activation_key = signal(String::new());
+        let activation_ctrl = signal(false);
+        let activation_alt = signal(false);
+        let activation_shift = signal(false);
+        let activation_meta = signal(false);
+        let game_mode_recording = signal(false);
+        let game_mode_display = signal(String::new());
+        let game_mode_key = signal(String::new());
+        let game_mode_ctrl = signal(false);
+        let game_mode_alt = signal(false);
+        let game_mode_shift = signal(false);
+        let game_mode_meta = signal(false);
+        let query = signal(String::new());
+        let query_caret_position = signal(0_usize);
+        let results = signal(Vec::<SearchResult>::new());
+        let selected_id = signal(String::new());
+        let selected_index = signal(0_usize);
+        let scroll_request = signal(false);
+        let selection_touched = signal(false);
+        let action_mode = signal(false);
+        let action_index = signal(0_usize);
+        let action_items = signal(Vec::<ActionItem>::new());
+        let action_scroll_pending = signal(false);
+        let recycle_bin_confirmation = signal(false);
+        let plugin_actions: Rc<RefCell<HashMap<String, PluginAction>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let inline_completion = signal(String::new());
+        let settings_visible = signal(false);
+        let query_history = Rc::new(RefCell::new(Vec::<String>::new()));
+        let stats_usage = signal(String::new());
+        let stats_top = signal(String::new());
+        let history_mode = signal(false);
+        let history_cursor = signal(None::<usize>);
+        let viewport_reset = signal(0_u64);
+        let shared_settings = Arc::new(RwLock::new(Settings::default()));
+        let priorities = signal(Vec::<PriorityEntry>::new());
+        let providers = Rc::new(RefCell::new(ProviderResults::default()));
+        let show_results = signal(true);
+        let launcher_width = signal(420_u16);
+        let launcher_height = signal(420_u16);
+        let recent_searches = signal(String::new());
+
+        let mut app = register_key_handlers(
+            app,
+            activation_recording,
+            activation_display,
+            activation_key,
+            activation_ctrl,
+            activation_alt,
+            activation_shift,
+            activation_meta,
+            activation_handle,
+            game_mode_recording,
+            game_mode_display,
+            game_mode_key,
+            game_mode_ctrl,
+            game_mode_alt,
+            game_mode_shift,
+            game_mode_meta,
+            game_mode_handle,
+            query,
+            query_caret_position,
+            results,
+            selected_id,
+            selected_index,
+            scroll_request,
+            selection_touched,
+            action_mode,
+            action_index,
+            action_items,
+            action_scroll_pending,
+            recycle_bin_confirmation,
+            Rc::clone(&plugin_actions),
+            inline_completion,
+            settings_visible,
+            query_history,
+            stats_usage,
+            stats_top,
+            history_mode,
+            history_cursor,
+            viewport_reset,
+            Arc::clone(&shared_settings),
+            priorities,
+            Rc::clone(&providers),
+            window_op,
+            cursor_visibility,
+            window_size,
+            show_results,
+            launcher_width,
+            launcher_height,
+            recent_searches,
+        );
+
+        HandlerHarness {
+            handler: app
+                .take_key_handler_for_test()
+                .expect("key handler must be registered"),
+            settings: shared_settings,
+            query,
+            results,
+            selected_id,
+            action_mode,
+            action_items,
+            priorities,
+            providers,
+            plugin_actions,
+            stats_top,
+        }
+    }
+
+    fn action(kind: ActionKind) -> ActionItem {
+        ActionItem {
+            id: String::from("row:action"),
+            label: String::from("label"),
+            kind,
+        }
+    }
+
+    /// Aligns the provider snapshot with the visible rows so the Enter path
+    /// acts on them instead of settling a fresh (empty) generation.
+    fn publish_query(harness: &HandlerHarness, query: &str) {
+        harness.query.set(query.to_owned());
+        harness.providers.borrow_mut().published_query = query.to_owned();
+    }
+
+    #[test]
+    fn action_bar_copy_file_enter_never_reaches_launch_counts() {
+        let mut harness = harness();
+        let row = application_row(
+            "application:target:c:\\windows\\notepad.exe",
+            "Notepad",
+            r"C:\Windows\notepad.exe",
+        );
+        publish_query(&harness, "notepad");
+        harness.results.set(vec![row.clone()]);
+        harness.selected_id.set(row.id.clone());
+        harness.action_mode.set(true);
+        // The clipboard write itself is inert while tests run (see
+        // clipboard_test_mode); the action still reports executed == true,
+        // which is what drives the launch gate.
+        harness.action_items.set(vec![action(ActionKind::CopyFile)]);
+
+        assert!(press(&mut harness.handler, Key::Enter));
+
+        let settings = harness.settings.read().unwrap();
+        assert!(
+            settings.launch_counts.is_empty(),
+            "a copy action must not rank the row"
+        );
+        assert_eq!(harness.stats_top.get(), "No data yet.");
+    }
+
+    #[test]
+    fn calculator_enter_never_reaches_launch_counts() {
+        let mut harness = harness();
+        let row = SearchResult {
+            id: String::from("builtin:calculator"),
+            title: String::from("= 2"),
+            subtitle: String::from("Calculator • 1 + 1"),
+            kind: ResultKind::Placeholder,
+            source: ResultSource::Plugin,
+            target: None,
+        };
+        publish_query(&harness, "1+1");
+        harness.results.set(vec![row.clone()]);
+        harness.selected_id.set(row.id.clone());
+        harness
+            .plugin_actions
+            .borrow_mut()
+            .insert(row.id.clone(), PluginAction::CopyText(String::from("2")));
+
+        assert!(press(&mut harness.handler, Key::Enter));
+
+        let settings = harness.settings.read().unwrap();
+        assert!(
+            settings.launch_counts.is_empty(),
+            "copying a calculator answer must not rank the row"
+        );
+        assert_eq!(harness.stats_top.get(), "No data yet.");
+    }
+
+    #[test]
+    fn set_priority_enter_never_reaches_launch_counts() {
+        let mut harness = harness();
+        let row = application_row(
+            "application:target:c:\\windows\\notepad.exe",
+            "Notepad",
+            r"C:\Windows\notepad.exe",
+        );
+        publish_query(&harness, "notepad");
+        harness.results.set(vec![row.clone()]);
+        harness.selected_id.set(row.id.clone());
+        harness.action_mode.set(true);
+        harness
+            .action_items
+            .set(vec![action(ActionKind::SetPriority)]);
+
+        assert!(press(&mut harness.handler, Key::Enter));
+
+        let settings = harness.settings.read().unwrap();
+        assert!(
+            settings.launch_counts.is_empty(),
+            "priority assignment must not rank the row"
+        );
+        assert_eq!(harness.stats_top.get(), "No data yet.");
+        assert_eq!(harness.priorities.get().len(), 1);
+        assert_eq!(settings.priority_entries.len(), 1);
+    }
 }

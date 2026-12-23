@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+
 use crate::search_match::{
     is_application_path, match_app_title, match_file_title, normalize, path_match_tier,
     path_query_text,
 };
+use crate::settings::{decayed_score, FilePick, LaunchCount};
 
 pub(crate) const MAX_RESULTS: usize = 16;
 
@@ -39,6 +42,60 @@ pub struct SearchResult {
     pub kind: ResultKind,
     pub source: ResultSource,
     pub target: Option<String>,
+}
+
+/// Sort key returned by [`SearchResult::priority_relevance`]. Lower is better.
+///
+/// Components, in order: path query tier, application pin (flag, order),
+/// provider tier, file pin (flag, order), remembered selection, title match
+/// tier, usage key, subtitle match, title tie-break.
+pub type RankKey = (u8, (u8, usize), u8, (u8, usize), u8, u8, u32, u8, String);
+
+/// Per-query ranking inputs beyond the query text itself. History references
+/// are optional so tests and callers without usage state keep the old order.
+#[derive(Clone, Copy)]
+pub struct RankingContext<'a> {
+    pub priorities: &'a [String],
+    pub launch_counts: Option<&'a HashMap<String, LaunchCount>>,
+    pub history_selections: Option<&'a HashMap<String, String>>,
+    pub file_picks: Option<&'a HashMap<String, FilePick>>,
+    pub prioritize_frequent_files: bool,
+    pub now_unix: u64,
+}
+
+impl<'a> RankingContext<'a> {
+    pub fn new(
+        priorities: &'a [String],
+        launch_counts: &'a HashMap<String, LaunchCount>,
+        history_selections: &'a HashMap<String, String>,
+        file_picks: &'a HashMap<String, FilePick>,
+        prioritize_frequent_files: bool,
+        now_unix: u64,
+    ) -> Self {
+        Self {
+            priorities,
+            launch_counts: Some(launch_counts),
+            history_selections: Some(history_selections),
+            file_picks: Some(file_picks),
+            prioritize_frequent_files,
+            now_unix,
+        }
+    }
+
+    pub fn priorities_only(priorities: &'a [String]) -> Self {
+        Self {
+            priorities,
+            launch_counts: None,
+            history_selections: None,
+            file_picks: None,
+            prioritize_frequent_files: false,
+            now_unix: 0,
+        }
+    }
+
+    pub fn without_history() -> Self {
+        Self::priorities_only(&[])
+    }
 }
 
 impl SearchResult {
@@ -93,18 +150,11 @@ impl SearchResult {
     /// Lower sort key means a result is more useful for the current query.
     /// The place a typed path names comes first, and otherwise applications
     /// deliberately outrank indexed files and folders.
-    pub fn relevance(&self, query: &str) -> (u8, u8, u8, String) {
-        let (path_tier, priority, _, provider_tier, title_tier, title) =
-            self.priority_relevance(query, &[]);
-        debug_assert_eq!(priority, 1);
-        (path_tier, provider_tier, title_tier, title)
+    pub fn relevance(&self, query: &str) -> RankKey {
+        self.priority_relevance(query, &RankingContext::without_history())
     }
 
-    pub(crate) fn priority_relevance(
-        &self,
-        query: &str,
-        priorities: &[String],
-    ) -> (u8, u8, usize, u8, u8, String) {
+    pub(crate) fn priority_relevance(&self, query: &str, context: &RankingContext<'_>) -> RankKey {
         let query = normalize(query);
         let title = normalize(&self.title);
         let subtitle = normalize(&self.subtitle);
@@ -131,34 +181,67 @@ impl SearchResult {
         } else {
             1
         };
-        let priority = if matches!(self.kind, ResultKind::Application) {
-            priorities
-                .iter()
-                .position(|id| id == &self.id)
-                .map(|index| index.saturating_add(1))
-        } else {
-            None
-        };
+        let is_application = matches!(self.kind, ResultKind::Application);
+        let is_file = matches!(self.kind, ResultKind::File);
+        let priority_position = context.priorities.iter().position(|id| id == &self.id);
         let exact_calculator = self.id == "builtin:calculator";
         let exact_shell_command = (self.id == "system:command-prompt"
             && matches!(query.as_str(), "cmd" | "command prompt" | "command line"))
             || (self.id == "system:powershell"
                 && matches!(query.as_str(), "powershell" | "pwsh" | "power shell"));
+        let app_pin = if exact_calculator || exact_shell_command {
+            (0, 0)
+        } else if is_application {
+            priority_position.map_or((1, 0), |index| (0, index.saturating_add(1)))
+        } else {
+            (1, 0)
+        };
+        let file_pin = if is_file {
+            priority_position.map_or((1, 0), |index| (0, index.saturating_add(1)))
+        } else {
+            (1, 0)
+        };
+        let preferred = if query.is_empty() {
+            1
+        } else if is_application {
+            let chosen = context
+                .history_selections
+                .and_then(|selections| selections.get(&query))
+                .is_some_and(|id| id == &self.id);
+            u8::from(!chosen)
+        } else if is_file && !context.prioritize_frequent_files {
+            let chosen = context
+                .file_picks
+                .and_then(|picks| picks.get(&query))
+                .is_some_and(|pick| pick.id == self.id);
+            u8::from(!chosen)
+        } else {
+            1
+        };
+        let usage_score = if query.is_empty() {
+            0
+        } else if is_application || (is_file && context.prioritize_frequent_files) {
+            context
+                .launch_counts
+                .and_then(|counts| counts.get(&self.id))
+                .map_or(0, |entry| {
+                    decayed_score(entry.frecency_score, entry.last_used_unix, context.now_unix)
+                })
+        } else {
+            0
+        };
+        let usage_key = u32::MAX - usage_score.min(u32::MAX as u64) as u32;
+        let title_key = if is_file { String::new() } else { title };
         (
             path_tier,
-            if exact_calculator || exact_shell_command {
-                0
-            } else {
-                priority.map_or(1, |_| 0)
-            },
-            if exact_calculator || exact_shell_command {
-                0
-            } else {
-                priority.unwrap_or_default()
-            },
+            app_pin,
             provider_tier,
-            title_tier.saturating_add(subtitle_match),
-            title,
+            file_pin,
+            preferred,
+            title_tier,
+            usage_key,
+            subtitle_match,
+            title_key,
         )
     }
 }

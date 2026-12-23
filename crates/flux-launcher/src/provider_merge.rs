@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 use flux_core::{ResultKind, ResultSource, SearchResult};
@@ -115,41 +115,56 @@ fn application_source_rank(result: &SearchResult) -> u8 {
     }
 }
 
+fn is_everything_file(result: &SearchResult) -> bool {
+    result.source == ResultSource::Everything && result.kind == ResultKind::File
+}
+
 /// Keep Everything's native modified-date order for non-application files.
 ///
 /// The global ranker still decides which provider tier occupies each result
-/// slot, so application results remain first. Only the Everything file slots
-/// are replaced in the order returned by the date-sorted IPC query.
+/// slot, so application results remain first. Only unexcluded Everything file
+/// slots whose rows are present in the provider's own answer are replaced, in
+/// the order returned by the date-sorted IPC query. Pinned or remembered files
+/// stay where ranking put them, and rows injected from history or found by the
+/// path probe are never overwritten by a misaligned zip.
 pub(crate) fn preserve_everything_file_order(
     merged: &mut [SearchResult],
     provider_order: &[SearchResult],
+    excluded_ids: &HashSet<String>,
+    reorder_files: bool,
 ) {
+    if !reorder_files {
+        return;
+    }
+    let eligible =
+        |result: &SearchResult| is_everything_file(result) && !excluded_ids.contains(&result.id);
+    let provider_ids = provider_order
+        .iter()
+        .filter(|result| is_everything_file(result))
+        .map(|result| result.id.as_str())
+        .collect::<HashSet<_>>();
     let mut available = merged
         .iter()
-        .filter(|result| {
-            result.source == ResultSource::Everything && result.kind == ResultKind::File
-        })
+        .filter(|result| eligible(result))
         .map(|result| (result.id.clone(), result.clone()))
         .collect::<HashMap<_, _>>();
     let slots = merged
         .iter()
         .enumerate()
-        .filter(|(_, result)| {
-            result.source == ResultSource::Everything && result.kind == ResultKind::File
-        })
+        .filter(|(_, result)| eligible(result) && provider_ids.contains(result.id.as_str()))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
 
-    for (slot, provider_result) in slots
-        .into_iter()
-        .zip(provider_order.iter().filter(|result| {
-            result.source == ResultSource::Everything && result.kind == ResultKind::File
-        }))
-    {
-        let Some(result) = available.remove(&provider_result.id) else {
+    let mut filled = 0;
+    for provider_row in provider_order.iter().filter(|result| eligible(result)) {
+        if filled >= slots.len() {
+            break;
+        }
+        let Some(result) = available.remove(&provider_row.id) else {
             continue;
         };
-        merged[slot] = result;
+        merged[slots[filled]] = result;
+        filled += 1;
     }
 }
 
@@ -198,11 +213,125 @@ mod tests {
         let mut merged = vec![application.clone(), older, newest];
         let provider_order = vec![merged[2].clone(), merged[1].clone()];
 
-        preserve_everything_file_order(&mut merged, &provider_order);
+        preserve_everything_file_order(&mut merged, &provider_order, &HashSet::new(), true);
 
         assert_eq!(merged[0].id, application.id);
         assert_eq!(merged[1].id, newest_id);
         assert_eq!(merged[2].id, older_id);
+    }
+
+    fn everything_file(path: &str) -> SearchResult {
+        SearchResult::file(
+            path.to_owned(),
+            path.rsplit('\\').next().unwrap_or(path).to_owned(),
+            String::new(),
+        )
+    }
+
+    fn assert_same_rows(before: &[SearchResult], after: &[SearchResult]) {
+        let mut expected = before.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        let mut actual = after.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        expected.sort();
+        actual.sort();
+        assert_eq!(
+            actual, expected,
+            "rows must be reordered, never lost or duplicated"
+        );
+    }
+
+    #[test]
+    fn injected_everything_row_keeps_its_slot_without_duplicating_provider_rows() {
+        let injected = everything_file(r"C:\Scripts\old.txt");
+        let newest = everything_file(r"C:\Scripts\a.txt");
+        let older = everything_file(r"C:\Scripts\b.txt");
+        let mut merged = vec![injected.clone(), newest.clone(), older.clone()];
+        let provider_order = vec![newest.clone(), older.clone()];
+        let before = merged.clone();
+
+        preserve_everything_file_order(&mut merged, &provider_order, &HashSet::new(), true);
+
+        assert_eq!(merged[0].id, injected.id);
+        assert_eq!(merged[1].id, newest.id);
+        assert_eq!(merged[2].id, older.id);
+        assert_same_rows(&before, &merged);
+    }
+
+    #[test]
+    fn filesystem_duplicate_does_not_misalign_provider_rows() {
+        let duplicate = SearchResult::from_existing_path(r"C:\Scripts\old.txt");
+        let newest = everything_file(r"C:\Scripts\a.txt");
+        let older = everything_file(r"C:\Scripts\b.txt");
+        let mut merged = vec![duplicate.clone(), newest.clone(), older.clone()];
+        let provider_order = vec![
+            everything_file(r"C:\Scripts\old.txt"),
+            newest.clone(),
+            older.clone(),
+        ];
+        let before = merged.clone();
+
+        preserve_everything_file_order(&mut merged, &provider_order, &HashSet::new(), true);
+
+        assert_eq!(merged[0].id, duplicate.id);
+        assert_eq!(merged[1].id, newest.id);
+        assert_eq!(merged[2].id, older.id);
+        assert_same_rows(&before, &merged);
+    }
+
+    #[test]
+    fn preserve_is_a_permutation_for_mismatched_and_duplicate_provider_rows() {
+        let first = everything_file(r"C:\Scripts\a.txt");
+        let second = everything_file(r"C:\Scripts\b.txt");
+        let missing = everything_file(r"C:\Scripts\missing.txt");
+        let injected = everything_file(r"C:\Scripts\injected.txt");
+        let scenarios: Vec<(Vec<SearchResult>, Vec<SearchResult>)> = vec![
+            (
+                vec![first.clone(), second.clone(), injected.clone()],
+                vec![second.clone(), first.clone()],
+            ),
+            (
+                vec![first.clone(), second.clone()],
+                vec![second.clone(), first.clone(), missing.clone()],
+            ),
+            (
+                vec![first.clone(), second.clone()],
+                vec![second.clone(), second.clone(), first.clone()],
+            ),
+            (
+                vec![injected.clone(), first.clone()],
+                vec![first.clone(), injected.clone(), first.clone()],
+            ),
+        ];
+
+        for (merged, provider_order) in scenarios {
+            let mut reordered = merged.clone();
+            preserve_everything_file_order(&mut reordered, &provider_order, &HashSet::new(), true);
+            assert_same_rows(&merged, &reordered);
+            let unique = reordered
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<std::collections::HashSet<_>>();
+            assert_eq!(unique.len(), reordered.len(), "no duplicated ids");
+        }
+    }
+
+    #[test]
+    fn excluded_pinned_file_keeps_its_ranked_slot_and_remaining_rows_follow_provider_order() {
+        let pinned = everything_file(r"C:\Scripts\pinned.txt");
+        let newest = everything_file(r"C:\Scripts\a.txt");
+        let older = everything_file(r"C:\Scripts\b.txt");
+        // The ranker put the pinned row first and swapped the two plain
+        // files; Everything still reports its own date order for all three.
+        let mut merged = vec![pinned.clone(), older.clone(), newest.clone()];
+        let provider_order = vec![pinned.clone(), newest.clone(), older.clone()];
+        let excluded = HashSet::from([pinned.id.clone()]);
+        let before = merged.clone();
+
+        preserve_everything_file_order(&mut merged, &provider_order, &excluded, true);
+
+        assert_eq!(merged[0].id, pinned.id);
+        assert_eq!(merged[1].id, newest.id);
+        assert_eq!(merged[2].id, older.id);
+        assert_same_rows(&before, &merged);
     }
 
     #[test]

@@ -1,13 +1,16 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 
 use flux_core::{
-    normalized_path_key, rank_results_with_priorities, PriorityEntry, ResultSource, SearchResult,
+    is_application_path, matches_search_text, normalized_path_key, now_unix, path_query_text,
+    rank_results_with_context, PriorityEntry, RankingContext, ResultSource, SearchResult, Settings,
 };
 use windui::signal::Signal;
 
 use super::applications::canonical_application_id;
+use super::path_cache::PathCache;
 use super::provider_merge::{
     merge_application_duplicates, preserve_everything_file_order, trace_query_probe,
 };
@@ -71,6 +74,37 @@ pub(crate) struct ProviderResults {
     /// for a keystroke would make a dead-end prefix show system commands until the
     /// next pause, which is a delay, not a saved repaint.
     pub(crate) published_providers: bool,
+    /// Applied settings used for usage ranking and history-backed candidates.
+    /// Tests that do not install settings keep the priority-only ranking path.
+    pub(crate) settings: Option<Arc<RwLock<Settings>>>,
+    /// Background-validated existence cache for remembered file targets.
+    pub(crate) path_cache: Option<PathCache>,
+    /// Newest ordinary file of the raw Everything response for the last
+    /// published query, used to decide whether an opened file clears its
+    /// per-query memory.
+    pub(crate) published_file_baseline: Option<PublishedFileBaseline>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublishedFileBaseline {
+    pub(crate) query: String,
+    pub(crate) newest_file_id: Option<String>,
+}
+
+fn capture_file_baseline(providers: &ProviderResults, query: &str) -> PublishedFileBaseline {
+    let newest_file_id = if providers.everything_ready {
+        providers
+            .everything
+            .iter()
+            .find(|result| result.kind == flux_core::ResultKind::File)
+            .map(|result| result.id.clone())
+    } else {
+        None
+    };
+    PublishedFileBaseline {
+        query: query.to_owned(),
+        newest_file_id,
+    }
 }
 
 impl ProviderResults {
@@ -96,6 +130,7 @@ impl ProviderResults {
         self.typing_active = true;
         self.pending_publish = false;
         self.published_providers = false;
+        self.published_file_baseline = None;
     }
 
     /// Arm the probe gate for this generation: the snapshot is not complete
@@ -145,6 +180,32 @@ impl ProviderResults {
     }
 
     pub(crate) fn merged(&self, query: &str, priorities: &[String]) -> Vec<SearchResult> {
+        let settings_guard = self
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.read().ok());
+        if let (Some(settings), Some(cache)) = (settings_guard.as_deref(), self.path_cache.as_ref())
+        {
+            cache.request_refresh(settings);
+        }
+        let history_files =
+            collect_history_files(query, settings_guard.as_deref(), self.path_cache.as_ref());
+        let context = RankingContext {
+            priorities,
+            launch_counts: settings_guard
+                .as_ref()
+                .map(|settings| &settings.launch_counts),
+            history_selections: settings_guard
+                .as_ref()
+                .map(|settings| &settings.history_selections),
+            file_picks: settings_guard
+                .as_ref()
+                .map(|settings| &settings.query_file_picks),
+            prioritize_frequent_files: settings_guard
+                .as_ref()
+                .is_some_and(|settings| settings.prioritize_frequent_files),
+            now_unix: now_unix(),
+        };
         let mut seen_ids = HashSet::new();
         let mut seen_places = HashSet::new();
         let collected = self
@@ -153,6 +214,7 @@ impl ProviderResults {
             .chain(&self.applications)
             .chain(&self.path_hits)
             .chain(&self.everything)
+            .chain(history_files.iter())
             .chain(&self.plugins)
             .chain(&self.native_plugins)
             .filter(|result| {
@@ -176,12 +238,122 @@ impl ProviderResults {
             .cloned()
             .collect::<Vec<_>>();
         let mut merged = merge_application_duplicates(collected);
-        rank_results_with_priorities(query, &mut merged, priorities);
-        preserve_everything_file_order(&mut merged, &self.everything);
+        rank_results_with_context(query, &mut merged, &context);
+        let prioritize_files = context.prioritize_frequent_files;
+        let mut excluded_file_ids = priorities.iter().cloned().collect::<HashSet<_>>();
+        if let Some(settings) = settings_guard.as_deref() {
+            for entry in &settings.priority_entries {
+                excluded_file_ids.insert(entry.id.clone());
+            }
+            if !prioritize_files {
+                if let Some(pick) = settings.file_pick_for(query) {
+                    excluded_file_ids.insert(pick.id.clone());
+                }
+            }
+        }
+        preserve_everything_file_order(
+            &mut merged,
+            &self.everything,
+            &excluded_file_ids,
+            !prioritize_files,
+        );
         merged.truncate(MAX_VISIBLE_RESULTS);
         trace_query_probe(query, &merged);
         merged
     }
+}
+
+fn is_ordinary_history_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    !trimmed.is_empty()
+        && path_query_text(trimmed).is_none()
+        && !trimmed.chars().any(|character| {
+            matches!(
+                character,
+                ':' | '|' | '!' | '*' | '?' | '"' | '<' | '>' | '\\' | '/'
+            )
+        })
+}
+
+fn history_candidate_matches(result: &SearchResult, query: &str) -> bool {
+    if matches_search_text(&result.title, query) {
+        return true;
+    }
+    let Some(target) = result.target.as_deref() else {
+        return false;
+    };
+    let trimmed = target.trim().trim_end_matches(['\\', '/']);
+    let (parent, file_name) = trimmed
+        .rsplit_once(['\\', '/'])
+        .map_or(("", trimmed), |(parent, name)| (parent, name));
+    let parent_name = parent.rsplit(['\\', '/']).next().unwrap_or(parent);
+    (!file_name.is_empty() && matches_search_text(file_name, query))
+        || (!parent_name.is_empty() && matches_search_text(parent_name, query))
+}
+
+/// History-backed file candidates: pinned files, the file remembered for this
+/// query, and launch-history entries that apply to the active ranking mode.
+/// Paths come only from the validated cache; existence is checked off the UI
+/// thread by the background worker.
+fn collect_history_files(
+    query: &str,
+    settings: Option<&Settings>,
+    cache: Option<&PathCache>,
+) -> Vec<SearchResult> {
+    let (Some(settings), Some(cache)) = (settings, cache) else {
+        return Vec::new();
+    };
+    if !is_ordinary_history_query(query) {
+        return Vec::new();
+    }
+    let mut targets = Vec::<String>::new();
+    let mut push = |target: &str| {
+        let target = target.trim();
+        if !target.is_empty() {
+            targets.push(target.to_owned());
+        }
+    };
+    for entry in &settings.priority_entries {
+        if entry.id.starts_with("file:") {
+            push(&entry.target);
+        }
+    }
+    if !settings.prioritize_frequent_files {
+        if let Some(pick) = settings.file_pick_for(query) {
+            push(&pick.target);
+        }
+    }
+    if let Some(id) = settings.history_selection_for(query) {
+        if let Some(path) = id.strip_prefix("file:") {
+            if is_application_path(path) {
+                push(path);
+            }
+        }
+    }
+    for (id, entry) in &settings.launch_counts {
+        if !id.starts_with("file:") {
+            continue;
+        }
+        let Some(target) = entry.target.as_deref() else {
+            continue;
+        };
+        if is_application_path(target) || settings.prioritize_frequent_files {
+            push(target);
+        }
+    }
+    let mut seen_paths = HashSet::new();
+    let mut rows = Vec::new();
+    for target in targets {
+        let key = target.to_ascii_lowercase();
+        if !seen_paths.insert(key) || !cache.is_valid(&target) {
+            continue;
+        }
+        let row = SearchResult::from_existing_path(&target);
+        if history_candidate_matches(&row, query) {
+            rows.push(row);
+        }
+    }
+    rows
 }
 
 /// Whether a commit may hold its snapshot back to spare a typing user a second
@@ -258,6 +430,7 @@ pub(crate) fn commit_provider_results(
         // query: the providers keep their data and the next key handler
         // republishes it once history mode ends.
         providers.published_query.clear();
+        providers.published_file_baseline = None;
         return;
     }
     let merged = providers.merged(query, priorities);
@@ -337,6 +510,8 @@ pub(crate) fn commit_provider_results(
         return;
     }
     providers.pending_publish = false;
+    let baseline = capture_file_baseline(providers, query);
+    providers.published_file_baseline = Some(baseline);
     providers.published_query = query.to_owned();
     providers.published_providers = true;
     // distinctUntilChanged: an identical snapshot must not rebuild the row
@@ -537,6 +712,8 @@ pub(crate) fn refresh_merged_results(
         ),
     );
     let mut providers = providers.borrow_mut();
+    let baseline = capture_file_baseline(&providers, &query.get());
+    providers.published_file_baseline = Some(baseline);
     providers.published_query = query.get();
     providers.pending_publish = false;
     drop(providers);
@@ -1530,5 +1707,283 @@ mod tests {
         providers.applications_ready = true;
         assert!(providers.core_ready());
         assert!(!providers.everything_ready);
+    }
+
+    fn everything_file(path: &str) -> SearchResult {
+        let name = path.rsplit('\\').next().unwrap_or(path);
+        SearchResult::file(path.to_owned(), name.to_owned(), String::new())
+    }
+
+    fn providers_with_history(
+        settings: Settings,
+        valid_targets: &[&str],
+        everything: Vec<SearchResult>,
+    ) -> ProviderResults {
+        let mut providers = ProviderResults::default();
+        providers.reset(1, Vec::new(), false);
+        providers.settings = Some(Arc::new(RwLock::new(settings)));
+        providers.path_cache = Some(PathCache::from_valid_targets(valid_targets));
+        providers.applications_ready = true;
+        providers.everything = everything;
+        providers.everything_ready = true;
+        providers
+    }
+
+    #[test]
+    fn frequent_old_cmd_is_injected_above_newer_everything_rows() {
+        let mut settings = Settings::default();
+        let now = now_unix();
+        for _ in 0..4 {
+            settings.record_launch_at(
+                r"file:C:\Scripts\backup.cmd",
+                "backup",
+                Some(r"C:\Scripts\backup.cmd"),
+                now,
+            );
+        }
+        let newer = (0..16)
+            .map(|index| everything_file(&format!(r"C:\New\backup-{index:02}.txt")))
+            .collect::<Vec<_>>();
+        let providers =
+            providers_with_history(settings, &[r"C:\Scripts\backup.cmd"], newer.clone());
+
+        let merged = providers.merged("backup", &[]);
+
+        assert_eq!(merged[0].id, r"file:C:\Scripts\backup.cmd");
+        assert_eq!(merged[0].kind, ResultKind::Application);
+        assert_eq!(merged.len(), MAX_VISIBLE_RESULTS);
+    }
+
+    #[test]
+    fn frequent_plain_file_is_injected_only_when_file_ranking_is_enabled() {
+        let mut settings = Settings::default();
+        let now = now_unix();
+        for _ in 0..8 {
+            settings.record_launch_at(
+                r"file:C:\Old\notes.txt",
+                "notes.txt",
+                Some(r"C:\Old\notes.txt"),
+                now,
+            );
+        }
+        let newer = vec![
+            everything_file(r"C:\New\notes-a.txt"),
+            everything_file(r"C:\New\notes-b.txt"),
+        ];
+        let providers =
+            providers_with_history(settings.clone(), &[r"C:\Old\notes.txt"], newer.clone());
+        let off = providers.merged("notes", &[]);
+        assert!(!off.iter().any(|row| row.id == r"file:C:\Old\notes.txt"));
+        assert_eq!(off[0].id, r"file:C:\New\notes-a.txt");
+
+        settings.prioritize_frequent_files = true;
+        let providers = providers_with_history(settings, &[r"C:\Old\notes.txt"], newer);
+        let on = providers.merged("notes", &[]);
+        assert_eq!(on[0].id, r"file:C:\Old\notes.txt");
+    }
+
+    #[test]
+    fn pinned_and_remembered_files_are_injected_when_old() {
+        let mut settings = Settings::default();
+        settings.add_priority(flux_core::PriorityEntry {
+            id: String::from(r"file:C:\Old\report-keep.txt"),
+            title: String::from("report-keep"),
+            target: String::from(r"C:\Old\report-keep.txt"),
+        });
+        settings.remember_file_pick(
+            "report",
+            r"file:C:\Old\report-picked.txt",
+            r"C:\Old\report-picked.txt",
+            1_000,
+        );
+        let newer = vec![
+            everything_file(r"C:\New\report-new.txt"),
+            everything_file(r"C:\New\report-other.txt"),
+        ];
+        let priorities = settings
+            .priority_entries
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>();
+        let providers = providers_with_history(
+            settings,
+            &[r"C:\Old\report-keep.txt", r"C:\Old\report-picked.txt"],
+            newer,
+        );
+
+        let merged = providers.merged("report", &priorities);
+
+        let ids = merged.iter().map(|row| row.id.as_str()).collect::<Vec<_>>();
+        assert!(ids.contains(&r"file:C:\Old\report-keep.txt"));
+        assert!(ids.contains(&r"file:C:\Old\report-picked.txt"));
+        assert_eq!(ids[0], r"file:C:\Old\report-keep.txt");
+        assert_eq!(ids[1], r"file:C:\Old\report-picked.txt");
+    }
+
+    #[test]
+    fn history_candidates_match_name_and_parent_folder_not_full_path() {
+        let row = SearchResult::from_existing_path(r"C:\Users\Alice\Documents\run.cmd");
+        assert!(history_candidate_matches(&row, "run.cmd"));
+        assert!(history_candidate_matches(&row, "Documents"));
+        assert!(history_candidate_matches(&row, "run"));
+        assert!(!history_candidate_matches(&row, "alice"));
+        assert!(!history_candidate_matches(&row, "users"));
+
+        let folder_row = SearchResult::from_existing_path(r"C:\Scripts\tools\deploy.txt");
+        assert!(history_candidate_matches(&folder_row, "tools"));
+        assert!(!history_candidate_matches(&folder_row, "C:\\Scripts"));
+    }
+
+    #[test]
+    fn history_candidates_are_skipped_for_paths_and_everything_syntax() {
+        assert!(!is_ordinary_history_query(""));
+        assert!(!is_ordinary_history_query("   "));
+        assert!(!is_ordinary_history_query(r"C:\Scripts\run.cmd"));
+        assert!(!is_ordinary_history_query("scripts\\run"));
+        assert!(!is_ordinary_history_query("ext:zip"));
+        assert!(!is_ordinary_history_query("dm:today"));
+        assert!(!is_ordinary_history_query("foo|bar"));
+        assert!(is_ordinary_history_query("run.cmd"));
+        assert!(is_ordinary_history_query("backup"));
+    }
+
+    fn ids(rows: &[SearchResult]) -> Vec<&str> {
+        rows.iter().map(|row| row.id.as_str()).collect()
+    }
+
+    #[test]
+    fn three_files_remember_non_newest_open_and_reset_when_newest_opens() {
+        let new_prefix = everything_file(r"C:\New\report-z.txt");
+        let new_exact = everything_file(r"C:\New\report");
+        let old_used = everything_file(r"C:\Old\report-old.txt");
+        let settings = Settings::default();
+        let providers = providers_with_history(
+            settings,
+            &[r"C:\Old\report-old.txt"],
+            vec![new_prefix.clone(), new_exact.clone(), old_used.clone()],
+        );
+
+        let initial = providers.merged("report", &[]);
+        assert_eq!(
+            ids(&initial),
+            vec![
+                new_prefix.id.as_str(),
+                new_exact.id.as_str(),
+                old_used.id.as_str()
+            ]
+        );
+
+        let settings_arc = providers.settings.as_ref().unwrap().clone();
+        let baseline = capture_file_baseline(&providers, "report");
+        {
+            let mut guard = settings_arc.write().unwrap();
+            assert!(crate::history_priorities::update_file_pick_on_open(
+                &mut guard,
+                "report",
+                &old_used,
+                false,
+                Some(&baseline),
+            ));
+        }
+        let after_old = providers.merged("report", &[]);
+        assert_eq!(
+            ids(&after_old),
+            vec![
+                old_used.id.as_str(),
+                new_prefix.id.as_str(),
+                new_exact.id.as_str()
+            ]
+        );
+
+        {
+            let mut guard = settings_arc.write().unwrap();
+            assert!(crate::history_priorities::update_file_pick_on_open(
+                &mut guard,
+                "report",
+                &new_prefix,
+                false,
+                Some(&baseline),
+            ));
+        }
+        let after_new = providers.merged("report", &[]);
+        assert_eq!(
+            ids(&after_new),
+            vec![
+                new_prefix.id.as_str(),
+                new_exact.id.as_str(),
+                old_used.id.as_str()
+            ]
+        );
+    }
+
+    #[test]
+    fn decayed_zero_score_keeps_newer_file_above_old_history_candidate() {
+        let new_row = SearchResult::file(
+            r"C:\Alpha\report.txt".to_owned(),
+            "report.txt".to_owned(),
+            r"C:\Alpha".to_owned(),
+        );
+        let old_row = SearchResult::from_existing_path(r"C:\Beta\report.txt");
+        let now = now_unix();
+        let mut settings = Settings {
+            prioritize_frequent_files: true,
+            ..Settings::default()
+        };
+        settings.launch_counts.insert(
+            old_row.id.clone(),
+            flux_core::LaunchCount {
+                title: String::from("report.txt"),
+                count: 5,
+                target: Some(r"C:\Beta\report.txt".to_owned()),
+                last_used_unix: now,
+                frecency_score: 0,
+            },
+        );
+        let providers =
+            providers_with_history(settings, &[r"C:\Beta\report.txt"], vec![new_row.clone()]);
+        let merged = providers.merged("report", &[]);
+        assert_eq!(merged[0].id, new_row.id);
+        assert_eq!(merged[1].id, old_row.id);
+
+        if let Some(settings) = providers.settings.as_ref() {
+            let mut guard = settings.write().unwrap();
+            let entry = guard.launch_counts.get_mut(&old_row.id).unwrap();
+            entry.frecency_score = 50_000;
+        }
+        let boosted = providers.merged("report", &[]);
+        assert_eq!(boosted[0].id, old_row.id);
+        assert_eq!(boosted[1].id, new_row.id);
+    }
+
+    #[test]
+    fn on_mode_ignores_file_picks_without_clearing_them_and_clear_history_resets() {
+        let new_row = everything_file(r"C:\New\report-z.txt");
+        let old_row = everything_file(r"C:\Old\report-old.txt");
+        let mut settings = Settings::default();
+        settings.remember_file_pick("report", &old_row.id, r"C:\Old\report-old.txt", now_unix());
+        settings.prioritize_frequent_files = true;
+        let providers = providers_with_history(
+            settings,
+            &[r"C:\Old\report-old.txt"],
+            vec![new_row.clone(), old_row.clone()],
+        );
+        let merged = providers.merged("report", &[]);
+        assert_eq!(merged[0].id, new_row.id);
+        assert!(providers
+            .settings
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap()
+            .file_pick_for("report")
+            .is_some());
+
+        {
+            let settings = providers.settings.as_ref().unwrap();
+            settings.write().unwrap().clear_query_history();
+        }
+        let after_clear = providers.merged("report", &[]);
+        assert_eq!(after_clear[0].id, new_row.id);
+        assert_eq!(after_clear[1].id, old_row.id);
     }
 }

@@ -103,6 +103,18 @@ The trace contains only message names, HWND/thread relationships, active HKL ide
 
 Search results remain bounded to 16 items per provider. Applications are deduplicated and ranked before ordinary Everything files. Query history is persisted atomically, deduplicated case-insensitively, and capped at 32 entries.
 
+### Usage-based ranking
+
+Flux learns from what you open and ranks results accordingly, all stored locally:
+
+- Selected results are remembered per query and injected near the top on the next search. Opening the newest file for a query clears that memory, so fresh results keep their date order.
+- Pinned results (`Set as priority` in the action menu) always rank above everything else, including usage ranking. Pins work for applications, files, and folders.
+- Every opened application and file increments a locally stored usage counter that slowly decays over time, so results you stop using fade out naturally. `Top opened` in `Settings > Stats` shows the most used entries.
+- The optional `Rank frequently opened files higher` setting in `Settings > General > Behavior` also lets frequently opened plain files rise above newer files. It is disabled by default so recent Everything results keep their date order.
+- Recent searches are shown in `Settings > Stats`. **Clear history** there forgets all remembered queries, selections, picks, and usage ranking in one step.
+
+Memory limits: 32 committed queries, 256 remembered selections and file picks, and 1024 ranked launch counts.
+
 ## Performance
 
 ### Flux memory measurements

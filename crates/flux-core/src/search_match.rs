@@ -1,4 +1,4 @@
-use super::search::SearchResult;
+use super::search::{RankingContext, SearchResult};
 
 pub fn matches_search_text(candidate: &str, query: &str) -> bool {
     PreparedQuery::new(query).matches(candidate, &mut String::new())
@@ -334,13 +334,24 @@ pub fn rank_results_with_priorities(
     results: &mut [SearchResult],
     priorities: &[String],
 ) {
-    results.sort_by_cached_key(|result| result.priority_relevance(query, priorities));
+    let context = RankingContext::priorities_only(priorities);
+    rank_results_with_context(query, results, &context);
+}
+
+pub fn rank_results_with_context(
+    query: &str,
+    results: &mut [SearchResult],
+    context: &RankingContext<'_>,
+) {
+    results.sort_by_cached_key(|result| result.priority_relevance(query, context));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::{ResultKind, ResultSource};
+    use crate::search::{RankingContext, ResultKind, ResultSource};
+    use crate::settings::{FilePick, LaunchCount};
+    use std::collections::HashMap;
 
     #[test]
     fn prepared_queries_answer_like_the_one_shot_matcher() {
@@ -758,5 +769,268 @@ mod tests {
         );
         assert_eq!(results[0].id, "application:chrome");
         assert_eq!(results[1].id, "application:steam");
+    }
+
+    fn app_row(id: &str, title: &str, source: ResultSource) -> SearchResult {
+        SearchResult {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            subtitle: String::from("Application • Start Menu"),
+            kind: ResultKind::Application,
+            source,
+            target: Some(format!(r"C:\Apps\{id}.lnk")),
+        }
+    }
+
+    fn everything_file_row(path: &str, title: &str, subtitle: &str) -> SearchResult {
+        SearchResult::file(path.to_owned(), title.to_owned(), subtitle.to_owned())
+    }
+
+    fn empty_launches() -> &'static HashMap<String, LaunchCount> {
+        static EMPTY: std::sync::OnceLock<HashMap<String, LaunchCount>> =
+            std::sync::OnceLock::new();
+        EMPTY.get_or_init(HashMap::new)
+    }
+
+    fn empty_selections() -> &'static HashMap<String, String> {
+        static EMPTY: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(HashMap::new)
+    }
+
+    fn empty_picks() -> &'static HashMap<String, FilePick> {
+        static EMPTY: std::sync::OnceLock<HashMap<String, FilePick>> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(HashMap::new)
+    }
+
+    fn launch_entry(count: u64, last_used_unix: u64, score: u64) -> LaunchCount {
+        LaunchCount {
+            title: String::from("entry"),
+            count,
+            target: None,
+            last_used_unix,
+            frecency_score: score,
+        }
+    }
+
+    #[test]
+    fn title_match_and_subtitle_match_are_separate_tiers() {
+        let mut results = vec![
+            everything_file_row(r"C:\report\aaa-report.txt", "aaa-report.txt", r"C:\report"),
+            everything_file_row(r"C:\backup\report-zzz.txt", "report-zzz.txt", r"C:\backup"),
+        ];
+        rank_results("report", &mut results);
+        assert_eq!(results[0].title, "report-zzz.txt");
+        assert_eq!(results[1].title, "aaa-report.txt");
+    }
+
+    #[test]
+    fn pinned_application_outranks_usage_and_pinned_file_stays_below_applications() {
+        let pinned_app = app_row(
+            "application:pinned",
+            "ChatGPT",
+            ResultSource::ApplicationCatalog,
+        );
+        let frequent_app = app_row(
+            "application:frequent",
+            "ChatGPT 2",
+            ResultSource::ApplicationCatalog,
+        );
+        let pinned_file = everything_file_row(r"C:\Notes\ChatGPT.txt", "ChatGPT.txt", r"C:\Notes");
+        let unpinned_file =
+            everything_file_row(r"C:\Notes\ChatGPT-2.txt", "ChatGPT-2.txt", r"C:\Notes");
+        let mut results = vec![
+            unpinned_file.clone(),
+            pinned_file.clone(),
+            frequent_app.clone(),
+            pinned_app.clone(),
+        ];
+        let priorities = vec![pinned_app.id.clone(), pinned_file.id.clone()];
+        let launch_counts = HashMap::from([
+            (frequent_app.id.clone(), launch_entry(50, 1_000, 50_000)),
+            (pinned_file.id.clone(), launch_entry(20, 1_000, 20_000)),
+            (unpinned_file.id.clone(), launch_entry(80, 1_000, 80_000)),
+        ]);
+        let context = RankingContext::new(
+            &priorities,
+            &launch_counts,
+            empty_selections(),
+            empty_picks(),
+            false,
+            1_000,
+        );
+        rank_results_with_context("ChatGPT", &mut results, &context);
+
+        assert_eq!(results[0].id, pinned_app.id);
+        assert_eq!(results[1].id, frequent_app.id);
+        assert_eq!(results[2].id, pinned_file.id);
+        assert_eq!(results[3].id, unpinned_file.id);
+    }
+
+    #[test]
+    fn remembered_application_selection_boosts_only_applications() {
+        let chosen = app_row(
+            "application:chosen",
+            "ChatGPT Old",
+            ResultSource::ApplicationCatalog,
+        );
+        let other = app_row(
+            "application:other",
+            "ChatGPT",
+            ResultSource::ApplicationCatalog,
+        );
+        let mut results = vec![other.clone(), chosen.clone()];
+        let selections = HashMap::from([(String::from("chatgpt"), chosen.id.clone())]);
+        let context = RankingContext::new(
+            &[],
+            empty_launches(),
+            &selections,
+            empty_picks(),
+            false,
+            1_000,
+        );
+        rank_results_with_context("chatgpt", &mut results, &context);
+        assert_eq!(results[0].id, chosen.id);
+        assert_eq!(results[1].id, other.id);
+    }
+
+    #[test]
+    fn file_pick_boosts_a_file_only_while_file_usage_ranking_is_off() {
+        let remembered = everything_file_row(r"C:\Reports\old.txt", "old.txt", r"C:\Reports");
+        let newer = everything_file_row(r"C:\Reports\new.txt", "new.txt", r"C:\Reports");
+        let mut picks = HashMap::new();
+        picks.insert(
+            String::from("report"),
+            FilePick {
+                id: remembered.id.clone(),
+                target: String::from(r"C:\Reports\old.txt"),
+                updated_unix: 500,
+            },
+        );
+        let mut results = vec![newer.clone(), remembered.clone()];
+        let off = RankingContext::new(
+            &[],
+            empty_launches(),
+            empty_selections(),
+            &picks,
+            false,
+            1_000,
+        );
+        rank_results_with_context("report", &mut results, &off);
+        assert_eq!(results[0].id, remembered.id);
+
+        let mut results = vec![newer.clone(), remembered.clone()];
+        let on = RankingContext::new(
+            &[],
+            empty_launches(),
+            empty_selections(),
+            &picks,
+            true,
+            1_000,
+        );
+        rank_results_with_context("report", &mut results, &on);
+        assert_eq!(
+            results[0].id, newer.id,
+            "picks are ignored when file ranking is on"
+        );
+    }
+
+    #[test]
+    fn usage_ranking_for_plain_files_requires_the_optional_setting() {
+        let old_used = everything_file_row(r"C:\Reports\old.txt", "old.txt", r"C:\Reports");
+        let new_unused = everything_file_row(r"C:\Reports\new.txt", "new.txt", r"C:\Reports");
+        let launch_counts = HashMap::from([(old_used.id.clone(), launch_entry(40, 1_000, 40_000))]);
+
+        let mut results = vec![new_unused.clone(), old_used.clone()];
+        let off = RankingContext::new(
+            &[],
+            &launch_counts,
+            empty_selections(),
+            empty_picks(),
+            false,
+            1_000,
+        );
+        rank_results_with_context("report", &mut results, &off);
+        assert_eq!(results[0].id, new_unused.id);
+        assert_eq!(results[1].id, old_used.id);
+
+        // Identical titles and subtitles leave the provider order in charge:
+        // the unused row stays first because title keys are empty for files.
+        let old_used_same_title =
+            everything_file_row(r"C:\Reports\a\report.txt", "report.txt", r"C:\Reports\a");
+        let new_unused_same_title =
+            everything_file_row(r"C:\Reports\z\report.txt", "report.txt", r"C:\Reports\z");
+        let mut results = vec![new_unused_same_title.clone(), old_used_same_title.clone()];
+        let launch_counts = HashMap::from([(
+            old_used_same_title.id.clone(),
+            launch_entry(40, 1_000, 40_000),
+        )]);
+        let on = RankingContext::new(
+            &[],
+            &launch_counts,
+            empty_selections(),
+            empty_picks(),
+            true,
+            1_000,
+        );
+        rank_results_with_context("report", &mut results, &on);
+        assert_eq!(results[0].id, old_used_same_title.id);
+        assert_eq!(results[1].id, new_unused_same_title.id);
+    }
+
+    #[test]
+    fn two_pins_keep_the_priorities_list_order_and_usage_does_not_override_it() {
+        let first = app_row(
+            "application:first",
+            "Tool",
+            ResultSource::ApplicationCatalog,
+        );
+        let second = app_row(
+            "application:second",
+            "Tool Two",
+            ResultSource::ApplicationCatalog,
+        );
+        let mut results = vec![second.clone(), first.clone()];
+        let priorities = vec![second.id.clone(), first.id.clone()];
+        let launch_counts = HashMap::from([(first.id.clone(), launch_entry(99, 1_000, 99_000))]);
+        let context = RankingContext::new(
+            &priorities,
+            &launch_counts,
+            empty_selections(),
+            empty_picks(),
+            true,
+            1_000,
+        );
+        rank_results_with_context("tool", &mut results, &context);
+        assert_eq!(results[0].id, second.id);
+        assert_eq!(results[1].id, first.id);
+    }
+
+    #[test]
+    fn empty_query_does_not_apply_usage_or_selection_boosts() {
+        let first = app_row(
+            "application:first",
+            "Alpha",
+            ResultSource::ApplicationCatalog,
+        );
+        let second = app_row(
+            "application:second",
+            "Beta",
+            ResultSource::ApplicationCatalog,
+        );
+        let mut results = vec![first.clone(), second.clone()];
+        let priorities = Vec::new();
+        let launch_counts = HashMap::from([(second.id.clone(), launch_entry(99, 1_000, 99_000))]);
+        let selections = HashMap::from([(String::from(""), second.id.clone())]);
+        let context = RankingContext::new(
+            &priorities,
+            &launch_counts,
+            &selections,
+            empty_picks(),
+            true,
+            1_000,
+        );
+        rank_results_with_context("", &mut results, &context);
+        assert_eq!(results[0].id, first.id);
+        assert_eq!(results[1].id, second.id);
     }
 }

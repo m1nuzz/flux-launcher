@@ -28,6 +28,7 @@ mod monitor;
 mod native_host;
 mod native_plugins;
 mod paint_trace;
+mod path_cache;
 mod path_probe;
 mod plugin_limits;
 mod plugin_transport;
@@ -169,6 +170,9 @@ fn main() {
         settings_stats::stats_texts(&settings.launch_counts, settings.total_queries_committed);
     let stats_usage = signal(stats_usage_text);
     let stats_top = signal(stats_top_text);
+    let recent_searches = signal(settings_stats::recent_searches_block(
+        &settings.query_history,
+    ));
     let show_results = signal(false);
     let activation_key = signal(settings.activation_hotkey.key.clone());
     let activation_display = signal(hotkeys::display_config(&settings.activation_hotkey));
@@ -213,6 +217,7 @@ fn main() {
     ));
     let visual_preview_generation = signal(0_u64);
     let clear_query_on_activation = signal(settings.clear_query_on_activation);
+    let prioritize_frequent_files = signal(settings.prioritize_frequent_files);
     let start_with_windows = signal(settings.start_with_windows);
     let auto_enable_everything = signal(settings.auto_enable_everything);
     let update_checks_enabled = signal(settings.update_checks_enabled);
@@ -255,6 +260,11 @@ fn main() {
 
     let results = signal(SearchModel::new().results().to_vec());
     let provider_results = Rc::new(RefCell::new(ProviderResults::default()));
+    {
+        let mut providers = provider_results.borrow_mut();
+        providers.settings = Some(Arc::clone(&shared_settings));
+        providers.path_cache = Some(path_cache::PathCache::spawn());
+    }
     let plugin_actions = Rc::new(RefCell::new(HashMap::<String, PluginAction>::new()));
     let result_source = results;
     let scroll_request_for_rows = signal(false);
@@ -296,6 +306,8 @@ fn main() {
         settings_visible,
         Rc::clone(&action_window_slot),
         show_results,
+        Rc::clone(&provider_results),
+        recent_searches,
     );
 
     let everything_install_prompt = ui_dialogs::build_everything_install_prompt(
@@ -439,6 +451,7 @@ fn main() {
         priorities,
         history_mode,
         preferred_result_ids,
+        Arc::clone(&shared_settings),
     );
 
     let everything_worker = background_tasks::spawn_everything_pipeline(
@@ -586,6 +599,7 @@ fn main() {
         show_results,
         launcher_width,
         launcher_height,
+        recent_searches,
     );
 
     let tray = tray_menu::build_tray(
@@ -621,6 +635,7 @@ fn main() {
         query_history: Rc::clone(&query_history),
         stats_usage,
         stats_top,
+        recent_searches,
         clear_history_confirm,
         history_cursor,
         priorities,
@@ -673,6 +688,7 @@ fn main() {
         launcher_height_slider,
         launcher_preview_text,
         clear_query_on_activation,
+        prioritize_frequent_files,
         start_with_windows,
         auto_enable_everything,
         update_checks_enabled,
@@ -776,6 +792,11 @@ fn main() {
         window_op.clone(),
         Rc::clone(&visual_preview_slot),
     );
+    let path_cache_for_window = provider_results
+        .borrow()
+        .path_cache
+        .clone()
+        .unwrap_or_default();
     app_shell::run_launcher(
         app,
         tray,
@@ -809,5 +830,6 @@ fn main() {
         Arc::clone(&shared_settings),
         selection_color,
         theme_handle,
+        path_cache_for_window,
     );
 }

@@ -1,13 +1,13 @@
 # Flux Launcher Privacy Policy
 
-Last updated: November 11, 2026
+Last updated: December 23, 2026
 
 Flux Launcher is a Windows launcher published by m1nuzz. This policy describes what the application stores on your device and what can leave it.
 
 ## Summary
 
 - Flux has no telemetry, analytics, advertising, accounts, or user tracking.
-- Settings, search history, and usage counters are stored locally on your device.
+- Settings, search history, remembered results, and usage counters are stored locally on your device.
 - Flux checks GitHub for stable updates and downloads them when you ask it to.
 - Google Search is an optional provider. It prepares a Google search result, and only opens that search in your default browser when you choose it. Google then receives the query.
 - Everything and Obsidian providers work locally.
@@ -15,7 +15,7 @@ Flux Launcher is a Windows launcher published by m1nuzz. This policy describes w
 
 ## Data stored locally
 
-Flux stores its configuration in `%APPDATA%\FluxLauncher\settings.json`. This includes your preferences, query history, saved launch counts, and other launcher state. This data stays on your device; Flux does not send it to the publisher. You can clear query history and launch counters in Settings, and you can remove the settings file at any time.
+Flux stores its configuration in `%APPDATA%\FluxLauncher\settings.json`. This includes your preferences, query history, saved launch counts, and other launcher state. To rank results, Flux also remembers which results you selected per query, which files you picked per query, and local timestamps with counters for the applications and files you open. These memories are used only for local ranking and are never sent anywhere. This data stays on your device; Flux does not send it to the publisher. You can forget all remembered queries, selections, and usage ranking at once with **Clear history** in `Settings > Stats`, and you can remove the settings file at any time.
 
 ## Network connections
 
