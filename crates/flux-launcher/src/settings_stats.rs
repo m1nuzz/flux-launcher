@@ -711,7 +711,7 @@ mod tests {
         assert!(settings.read().unwrap().history_selections.is_empty());
         assert!(settings.read().unwrap().history_selection_times.is_empty());
         assert!(settings.read().unwrap().query_file_picks.is_empty());
-        assert_eq!(settings.read().unwrap().prioritize_frequent_files, false);
+        assert!(!settings.read().unwrap().prioritize_frequent_files);
         assert_eq!(
             usage.get(),
             "No committed searches yet. Run a search to see stats here."
