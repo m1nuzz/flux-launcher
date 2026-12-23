@@ -4,8 +4,8 @@ use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 
 use flux_core::{
-    is_application_path, matches_search_text, normalized_path_key, now_unix, path_query_text,
-    rank_results_with_context, PriorityEntry, RankingContext, ResultSource, SearchResult, Settings,
+    is_application_path, normalized_path_key, now_unix, path_query_text, rank_results_with_context,
+    PreparedQuery, PriorityEntry, RankingContext, ResultSource, SearchResult, Settings,
 };
 use windui::signal::Signal;
 
@@ -311,20 +311,33 @@ fn is_ordinary_history_query(query: &str) -> bool {
         })
 }
 
-fn history_candidate_matches(result: &SearchResult, query: &str) -> bool {
-    if matches_search_text(&result.title, query) {
-        return true;
-    }
-    let Some(target) = result.target.as_deref() else {
-        return false;
-    };
-    let trimmed = target.trim().trim_end_matches(['\\', '/']);
+/// Candidate match for one stored target: its file name or its parent folder
+/// name answering the query. Mirrors what `SearchResult::from_existing_path`
+/// exposes as title and parent, so a non-matching history entry is skipped
+/// before the existence cache and the row's allocations. The query is prepared
+/// once per ranking pass instead of once per entry.
+fn history_target_matches(target: &str, prepared: &PreparedQuery, scratch: &mut String) -> bool {
+    let place = target.trim().trim_matches('"');
+    let trimmed = place.trim_end_matches(['\\', '/']);
     let (parent, file_name) = trimmed
         .rsplit_once(['\\', '/'])
         .map_or(("", trimmed), |(parent, name)| (parent, name));
     let parent_name = parent.rsplit(['\\', '/']).next().unwrap_or(parent);
-    (!file_name.is_empty() && matches_search_text(file_name, query))
-        || (!parent_name.is_empty() && matches_search_text(parent_name, query))
+    (!file_name.is_empty() && prepared.matches(file_name, scratch))
+        || (!parent_name.is_empty() && prepared.matches(parent_name, scratch))
+}
+
+#[cfg(test)]
+fn history_candidate_matches(result: &SearchResult, query: &str) -> bool {
+    let prepared = PreparedQuery::new(query);
+    let mut scratch = String::new();
+    if prepared.matches(&result.title, &mut scratch) {
+        return true;
+    }
+    result
+        .target
+        .as_deref()
+        .is_some_and(|target| history_target_matches(target, &prepared, &mut scratch))
 }
 
 /// History-backed file candidates: pinned files, the file remembered for this
@@ -386,17 +399,19 @@ fn collect_history_files(
             }
         }
     }
+    let prepared = PreparedQuery::new(query);
+    let mut scratch = String::new();
     let mut seen_paths = HashSet::new();
     let mut rows = Vec::new();
     for target in targets {
         let key = target.to_ascii_lowercase();
-        if !seen_paths.insert(key) || !cache.is_valid(&target) {
+        if !seen_paths.insert(key)
+            || !history_target_matches(&target, &prepared, &mut scratch)
+            || !cache.is_valid(&target)
+        {
             continue;
         }
-        let row = SearchResult::from_existing_path(&target);
-        if history_candidate_matches(&row, query) {
-            rows.push(row);
-        }
+        rows.push(SearchResult::from_existing_path(&target));
     }
     rows
 }
