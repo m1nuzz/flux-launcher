@@ -252,38 +252,64 @@ pub(crate) fn spawn_everything_pipeline(
             ));
             return;
         }
-        if response.sequence != sequence_for_everything.get()
-            || response.query != normalize_everything_query(&query_for_everything.get())
-        {
+        let current_seq = sequence_for_everything.get();
+        let current_query = query_for_everything.get();
+        let current_norm = normalize_everything_query(&current_query);
+        if !response.available {
+            if response.sequence != current_seq || response.query != current_norm {
+                return;
+            }
+            let mut providers = providers_for_everything.borrow_mut();
+            if providers.sequence != response.sequence {
+                return;
+            }
+            providers.everything_ready = true;
+            providers.everything_deferred = false;
+            providers.everything_local_exact = false;
+            if everything_installed_for_response.get() {
+                everything_status_for_response.set(String::from(
+                    "Everything is installed but its local IPC is unavailable",
+                ));
+            } else {
+                everything_status_for_response.set(String::from(
+                    "Everything is not installed. Install it with winget to enable file search.",
+                ));
+            }
+            status_for_everything.set(response.status);
             return;
         }
         let mut providers = providers_for_everything.borrow_mut();
-        if providers.sequence != response.sequence {
+        // Cache this query's trailing window even if a newer keystroke has
+        // already superseded it: that next query may be a plain extension and
+        // can be answered from this window in ~1 ms.
+        let has_window = response.window.is_some();
+        if let Some(window) = response.window {
+            providers.everything_windows.insert(window);
+        }
+        if providers.sequence != current_seq
+            || response.sequence != current_seq
+            || response.query != current_norm
+        {
             return;
         }
+
+        everything_installed_for_response.set(true);
+        everything_status_for_response.set(String::from("Everything IPC is available"));
+        providers.everything = response.results;
         providers.everything_ready = true;
-        if response.available {
-            everything_installed_for_response.set(true);
-            everything_status_for_response.set(String::from("Everything IPC is available"));
-            providers.everything = response.results;
-        } else if everything_installed_for_response.get() {
-            everything_status_for_response.set(String::from(
-                "Everything is installed but its local IPC is unavailable",
-            ));
-        } else {
-            everything_status_for_response.set(String::from(
-                "Everything is not installed. Install it with winget to enable file search.",
-            ));
-        }
+        providers.everything_deferred = false;
+        providers.everything_local_exact = true;
+
+        super::paint_trace::note(
+            "commit-everything",
+            &format!(
+                "query={} rows={} window={}",
+                current_query,
+                providers.everything.len(),
+                has_window
+            ),
+        );
         if providers.core_ready() {
-            super::paint_trace::note(
-                "commit-everything",
-                &format!(
-                    "query={} rows={}",
-                    query_for_everything.get(),
-                    providers.built_in.len() + providers.applications.len()
-                ),
-            );
             let priorities = priorities_for_everything
                 .get()
                 .iter()
@@ -291,7 +317,7 @@ pub(crate) fn spawn_everything_pipeline(
                 .collect::<Vec<_>>();
             commit_provider_results(
                 &mut providers,
-                &query_for_everything.get(),
+                &current_query,
                 &priorities,
                 selected_id_for_everything,
                 selected_index_for_everything,
@@ -300,6 +326,8 @@ pub(crate) fn spawn_everything_pipeline(
                 history_mode_for_everything,
                 Publish::DeferWhileTyping,
             );
+        } else {
+            providers.pending_publish = true;
         }
         status_for_everything.set(response.status);
     });

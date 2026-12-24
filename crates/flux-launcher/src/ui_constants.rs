@@ -84,14 +84,11 @@ pub(crate) const SEARCH_INTERVAL: Duration = Duration::from_millis(16);
 // or after the window is a pause and fires immediately. Applications always
 // stay immediate.
 pub(crate) const SLOW_PROVIDER_DEBOUNCE_MS: u64 = 150;
-/// Minimum spacing between consecutive Everything dispatches, independent of
-/// the typing-burst debounce. A date-sorted query on an 8.5M-item index costs
-/// ~0.7-0.85 s of Everything CPU even for a short prefix, so a steady 250 ms
-/// per-key typist still paid one full index scan per letter: 5 queries for
-/// "report" (~3.9 s CPU). 500 ms means a 250 ms/key typist pays for every
-/// other letter (3 scans instead of 5) while the final keystroke still lands
-/// immediately whenever the previous dispatch was at least 500 ms ago; a fast
-/// burst stays at a single settled query once the typing pauses.
+/// Minimum spacing between direct Everything dispatches for syntax queries
+/// (`ext:`, `parent:`, paths) that cannot build a trailing window. Plain
+/// literal queries dispatch immediately unless a window answers them locally,
+/// so keeping the 500 ms coalescing window here removes the CPU regression
+/// against the merge-base without adding latency to the window fast path.
 pub(crate) const EVERYTHING_MIN_REQUEST_GAP_MS: u64 = 500;
 // One letter matches a large share of the index, and Everything's date sort is a
 // full sort of every match, so single-character prefixes are not sent at all.

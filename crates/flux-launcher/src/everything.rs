@@ -10,10 +10,12 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-use everything_ipc::wm::{EverythingClient, RequestFlags, Sort};
-use flux_core::{ResultKind, SearchResult};
+use everything_ipc::wm::{EverythingClient, RequestFlags, SearchFlags, Sort};
+use flux_core::SearchResult;
 
-use crate::applications::canonical_application_id;
+use super::everything_window::{
+    is_plain_ascii_query, make_everything_result, EverythingWindow, WINDOW_MAX_RESULTS,
+};
 use windui::prelude::Sender;
 
 const MAX_RESULTS: u32 = 16;
@@ -258,6 +260,7 @@ pub struct EverythingResponse {
     pub results: Vec<SearchResult>,
     pub status: String,
     pub available: bool,
+    pub window: Option<EverythingWindow>,
 }
 
 #[derive(Clone, Debug)]
@@ -266,6 +269,22 @@ struct EverythingRequest {
     query: String,
 }
 
+/// Single-flight Everything worker. Every reply is tagged with the sequence
+/// and normalized query of the request that produced it; cache-before-sequence
+/// in `background_tasks` deliberately keeps a trailing window even when a newer
+/// keystroke has superseded the reply, while result commits require both the
+/// current sequence and query to match.
+///
+/// `everything-ipc` 0.1.4 delivers any `WM_COPYDATA` reply to the *current*
+/// receiver without checking its `id`, and does not join its message thread on
+/// drop unless `drop-join-thread` is enabled. A late reply can therefore land on
+/// the next query's receiver; `query_everything` rejects replies whose `id` is
+/// not greater than the last accepted id, or that lack the requested columns,
+/// and drops the client so a desynced reply window is never reused. The check
+/// is deliberately tolerant of Everything omitting optional columns or falling
+/// back to another sort on machines without fast date modified sort. Cache
+/// insertion still keys by the request's own base, so a mismatched reply can
+/// never poison the window cache.
 pub struct EverythingWorker {
     latest: Arc<Mutex<Option<EverythingRequest>>>,
     wake: SyncSender<()>,
@@ -281,6 +300,7 @@ impl EverythingWorker {
             .name(String::from("flux-everything"))
             .spawn(move || {
                 let mut client = None::<EverythingClient>;
+                let mut last_reply_id = None::<u32>;
                 while receiver.recv().is_ok() {
                     let Some(request) = latest_for_worker
                         .lock()
@@ -289,7 +309,7 @@ impl EverythingWorker {
                     else {
                         continue;
                     };
-                    let response = query_everything(&mut client, request);
+                    let response = query_everything(&mut client, &mut last_reply_id, request);
                     let _ = output.send(response);
                 }
             })
@@ -308,6 +328,7 @@ impl EverythingWorker {
 
 fn query_everything(
     client: &mut Option<EverythingClient>,
+    last_reply_id: &mut Option<u32>,
     request: EverythingRequest,
 ) -> EverythingResponse {
     if client.is_none() {
@@ -321,19 +342,37 @@ fn query_everything(
             results: Vec::new(),
             status: String::from("Everything is not available"),
             available: false,
+            window: None,
         };
     };
 
     let query = request.query.clone();
-    // Non-blocking send + bounded wait (C2-lite): query_wait would park this
-    // worker without a usable bound while Everything is busy, serializing all
-    // later queries behind a stale one. The crate drops replaced senders, so
-    // a single-flight worker can never strand a receiver here.
+    let query_lower = query.to_lowercase();
+    let keep_window = is_plain_ascii_query(&query_lower);
+    // Plain queries fetch a small trailing window in Everything's own order.
+    // The IPC scan cost is dominated by sorting and counting all matches, so
+    // 1024 rows costs about 1 ms more than 16 while letting the next keystroke
+    // answer locally when it is a plain extension of this query. Syntax queries
+    // never build a window, so they need only 16 rows.
+    let request_flags = if keep_window {
+        RequestFlags::FileName | RequestFlags::Path | RequestFlags::DateModified
+    } else {
+        RequestFlags::FileName | RequestFlags::Path
+    };
+    // Explicitly pin the search semantics: Everything's UI settings
+    // (`match_case`, `match_whole_word`, `match_diacritics`, `match_regex`) are
+    // ambient, but EVERYTHING_IPC_QUERY2 carries its own flags and empty flags
+    // give plain case-insensitive, diacritic-insensitive substring matching.
     let receiver = match ipc_client
         .query(&query)
-        .request_flags(RequestFlags::FileName | RequestFlags::Path)
+        .search_flags(SearchFlags::empty())
+        .request_flags(request_flags)
         .sort(Sort::DateModifiedDescending)
-        .max_results(MAX_RESULTS)
+        .max_results(if keep_window {
+            WINDOW_MAX_RESULTS
+        } else {
+            MAX_RESULTS
+        })
         .call()
     {
         Ok(receiver) => receiver,
@@ -345,56 +384,82 @@ fn query_everything(
                 results: Vec::new(),
                 status: format!("Everything query failed to send: {error}"),
                 available: false,
+                window: None,
             };
         }
     };
     let list = match receiver.recv_timeout(QUERY_TIMEOUT) {
         Ok(list) => list,
         Err(_) => {
-            // Keep the client: the next request replaces the sender and cancels
-            // this query inside Everything (one query per window), so dropping
-            // the client here only paid a reconnect on the next keystroke.
+            // After a timeout a late reply could be delivered to the next
+            // query's sender by the crate. Recreate the client on the next query
+            // instead of reusing a reply window with stale sender state.
+            *client = None;
             return EverythingResponse {
                 sequence: request.sequence,
                 query: request.query,
                 results: Vec::new(),
                 status: String::from("Everything query timed out"),
                 available: false,
+                window: None,
             };
         }
     };
+    // `everything-ipc` routes a WM_COPYDATA reply to whichever receiver is
+    // current, without verifying that its id matches the pending query. Ids are
+    // allocated from one monotonic process-wide counter, so a reply with an id
+    // not greater than the last accepted one is stale. Require the columns we
+    // decode, but tolerate Everything omitting optional flags or falling back
+    // to another sort on hosts without fast date modified sort.
+    let stale_reply = last_reply_id.is_some_and(|prev| list.id() <= prev)
+        || !list
+            .request_flags()
+            .contains(RequestFlags::FileName | RequestFlags::Path);
+    if stale_reply {
+        *client = None;
+        return EverythingResponse {
+            sequence: request.sequence,
+            query: request.query,
+            results: Vec::new(),
+            status: String::from("Everything reply did not match the pending request"),
+            available: false,
+            window: None,
+        };
+    }
+    *last_reply_id = Some(list.id());
+    let total_len = list.total_len();
+    let complete = list.len() == total_len && total_len <= WINDOW_MAX_RESULTS as usize;
     let results = list
         .iter()
+        .take(MAX_RESULTS as usize)
         .filter_map(|item| {
             let title = item.get_string(RequestFlags::FileName)?;
             let folder = item.get_string(RequestFlags::Path).unwrap_or_default();
-            let path = join_everything_path(&folder, &title);
-            let mut result = SearchResult::file(path.clone(), title, folder);
-            if result.kind == ResultKind::Application {
-                if let Some(canonical_id) = canonical_application_id(&path) {
-                    result.id = canonical_id;
-                }
-            }
-            Some(result)
+            Some(make_everything_result(&title, &folder))
         })
         .collect::<Vec<_>>();
+    let window = if keep_window {
+        let rows = list.iter().map(|item| {
+            let title = item.get_string(RequestFlags::FileName).unwrap_or_default();
+            let folder = item.get_string(RequestFlags::Path).unwrap_or_default();
+            let date = item
+                .get_time(RequestFlags::DateModified)
+                .map(|ft| ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64))
+                .unwrap_or_default();
+            (title, folder, date)
+        });
+        EverythingWindow::from_display_rows(query_lower, rows, complete)
+    } else {
+        None
+    };
     EverythingResponse {
         sequence: request.sequence,
         query: request.query,
         status: format!("{} Everything result(s)", results.len()),
         results,
         available: true,
+        window,
     }
-}
-
-fn join_everything_path(folder: &str, filename: &str) -> String {
-    if folder.is_empty() {
-        return filename.to_owned();
-    }
-    if folder.ends_with('\\') {
-        return format!("{folder}{filename}");
-    }
-    format!("{folder}\\{filename}")
 }
 
 #[cfg(test)]
@@ -403,10 +468,8 @@ mod tests {
     use super::is_everything_tasklist_line;
     #[cfg(windows)]
     use super::EverythingStarterGuard;
-    use super::{
-        join_everything_path, should_start_everything, startup_args, winget_install_args,
-        WINGET_PACKAGE_ID,
-    };
+    use super::{should_start_everything, startup_args, winget_install_args, WINGET_PACKAGE_ID};
+    use crate::everything_window::join_everything_path;
 
     #[test]
     fn startup_uses_official_background_option() {

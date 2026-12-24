@@ -14,6 +14,7 @@ mod builtin_obsidian;
 mod cli;
 mod color_picker;
 mod everything;
+mod everything_window;
 mod fullscreen;
 mod history_priorities;
 mod host_protocol;

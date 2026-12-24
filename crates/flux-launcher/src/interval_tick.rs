@@ -12,6 +12,7 @@ use windui::signal::Signal;
 
 use super::applications::ApplicationWorker;
 use super::everything::EverythingWorker;
+use super::everything_window::is_plain_ascii_query;
 use super::path_probe::{is_remote_path_query, PathProbeWorker};
 use super::plugins::{FlowPluginWorker, NativePluginWorker, PluginAction};
 use super::provider_merge::normalize_built_in_executable_targets;
@@ -820,7 +821,7 @@ pub(crate) fn register_interval(
         let has_query = !next_query.trim().is_empty();
         let since_last_everything_request_ms =
             last_everything_request_ms.map(|at| now_ms.saturating_sub(at));
-        let typing_burst = everything_request_deferred(
+        let syntax_coalesced = everything_request_deferred(
             &last_query,
             now_ms.saturating_sub(last_query_change_ms),
             since_last_everything_request_ms,
@@ -866,9 +867,12 @@ pub(crate) fn register_interval(
             // gap opens without re-firing plugins (gated by `slow_sent_sequence`).
             let everything_expected_now = auto_enable_everything_for_interval.get()
                 && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN;
+            let everything_local_exact_now =
+                providers_for_interval.borrow().everything_local_exact;
             if has_query
                 && everything_sent_sequence != sequence
                 && everything_expected_now
+                && !everything_local_exact_now
                 && everything_settled_due(
                     now_ms,
                     last_query_change_ms,
@@ -923,7 +927,10 @@ pub(crate) fn register_interval(
             // commit below still holds while another provider owes rows.
             let probe_gate_opened =
                 providers.path_probe_budget_spent(now_ms) && providers.core_ready();
-            if (query_is_quiet && providers.pending_publish) || probe_gate_opened {
+            if (providers.pending_publish
+                && (query_is_quiet || providers.everything_local_exact))
+                || probe_gate_opened
+            {
                 let priority_ids = priorities_for_interval
                     .get()
                     .into_iter()
@@ -991,32 +998,11 @@ pub(crate) fn register_interval(
             }
             return;
         }
+        let mut window_hit_status: Option<String> = None;
         history_mode_for_interval.set(false);
         show_results_for_interval.set(has_query);
         sequence = sequence.wrapping_add(1);
         sequence_for_interval.set(sequence);
-        // Ask the file provider about the text the user just typed, in this same
-        // tick, unless the previous change is still fresh: a typing burst waits
-        // for the quiet tick so one word costs one index scan instead of one per
-        // letter. A change that follows a pause still asks right here - waiting
-        // for a settled tick first put 16-30 ms in front of Everything's own
-        // round trip, which is the whole of the window during which the panel
-        // can only show the previous prefix's rows.
-        if auto_enable_everything_for_interval.get()
-            && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN
-        {
-            if typing_burst {
-                super::paint_trace::note(
-                    "request-everything-deferred",
-                    &format!("query={next_query}"),
-                );
-            } else {
-                everything_sent_sequence = sequence;
-                last_everything_request_ms = Some(now_ms);
-                super::paint_trace::note("request-everything", &format!("query={next_query}"));
-                everything_worker.request(sequence, normalize_everything_query(&next_query));
-            }
-        }
         // A typed path is answered by the filesystem itself, not only by the
         // indexer: a volume Everything does not cover still holds real folders. A
         // share is not asked about here - one `stat` on a dead one cannot be
@@ -1051,8 +1037,41 @@ pub(crate) fn register_interval(
                 && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN;
             let mut providers = providers_for_interval.borrow_mut();
             providers.reset(sequence, built_in_results.clone(), everything_expected);
-            if everything_expected && typing_burst {
-                providers.defer_everything();
+            if everything_expected {
+                let norm_q = normalize_everything_query(&next_query);
+                if let Some(rows) = providers.everything_windows.exact_results(&norm_q) {
+                    // A plain extension of the previous query with >=16 matches
+                    // in its 1024-row window: Everything's own order certifies
+                    // the exact top-16 without another index scan.
+                    window_hit_status =
+                        Some(format!("{} Everything result(s) from window", rows.len()));
+                    providers.everything = rows;
+                    providers.everything_ready = true;
+                    providers.everything_deferred = false;
+                    providers.everything_local_exact = true;
+                    everything_sent_sequence = sequence;
+                    super::paint_trace::note(
+                        "everything-window-hit",
+                        &format!("query={norm_q}"),
+                    );
+                } else if !is_plain_ascii_query(&norm_q) && syntax_coalesced {
+                    // Syntax queries build no window, so burst coalescing saves
+                    // full index scans without costing any window fast path.
+                    providers.defer_everything();
+                    super::paint_trace::note(
+                        "request-everything-deferred",
+                        &format!("query={next_query}"),
+                    );
+                } else {
+                    // One direct Everything query per plain keystroke, fetching
+                    // a 1024-row window so the following keystroke can often be
+                    // served locally in ~1 ms.
+                    everything_sent_sequence = sequence;
+                    last_everything_request_ms = Some(now_ms);
+                    providers.begin_everything();
+                    super::paint_trace::note("request-everything", &format!("query={next_query}"));
+                    everything_worker.request(sequence, norm_q);
+                }
             }
             if path_probe_requested {
                 providers.expect_path_probe(now_ms);
@@ -1128,6 +1147,9 @@ pub(crate) fn register_interval(
         );
         request_scroll(scroll_request_for_interval);
         if !has_query {
+            // Activation clears the query on hide: drop any cached window so
+            // the next activation starts with fresh Everything rows.
+            providers_for_interval.borrow_mut().everything_windows.clear();
             inline_completion_for_interval.set(String::new());
             status_for_interval.set(String::from("Ready"));
         } else {
@@ -1137,6 +1159,9 @@ pub(crate) fn register_interval(
             // Applications stay immediate so the top row answers within a
             // single tick; slow providers follow through the debounced path.
             application_worker.request(sequence, next_query.clone());
+        }
+        if let Some(status) = window_hit_status.take() {
+            status_for_interval.set(status);
         }
     })
     .on_frame(move |_ctx| {

@@ -10,6 +10,7 @@ use flux_core::{
 use windui::signal::Signal;
 
 use super::applications::canonical_application_id;
+use super::everything_window::EverythingWindowCache;
 use super::path_cache::PathCache;
 use super::provider_merge::{
     merge_application_duplicates, preserve_everything_file_order, trace_query_probe,
@@ -47,6 +48,11 @@ pub(crate) struct ProviderResults {
     pub(crate) built_in: Vec<SearchResult>,
     pub(crate) applications: Vec<SearchResult>,
     pub(crate) everything: Vec<SearchResult>,
+    pub(crate) everything_windows: EverythingWindowCache,
+    /// True when `self.everything` already holds a proven-exact answer for the
+    /// current generation (`self.sequence`), so commits need not wait for a
+    /// typing-quiet pause to show exact rows.
+    pub(crate) everything_local_exact: bool,
     pub(crate) plugins: Vec<SearchResult>,
     pub(crate) native_plugins: Vec<SearchResult>,
     /// Places the filesystem probe resolved for this generation. Chained before
@@ -124,6 +130,7 @@ impl ProviderResults {
         self.built_in = built_in;
         self.applications.clear();
         self.everything.clear();
+        self.everything_local_exact = false;
         self.plugins.clear();
         self.native_plugins.clear();
         self.path_hits.clear();
@@ -496,7 +503,7 @@ pub(crate) fn commit_provider_results(
     let merged = providers.merged(query, priorities);
     let shown = results.get();
     let defer = publish == Publish::DeferWhileTyping;
-    let hold = defer && providers.typing_active;
+    let hold = defer && providers.typing_active && !providers.everything_local_exact;
     // Both holds below exist to stop the panel rebuilding the same rows twice for
     // one keystroke, or collapsing to a shorter list for a frame. Neither is a
     // reason to hide a result the user has not seen yet: the applications provider
@@ -618,6 +625,7 @@ pub(crate) fn commit_provider_results(
             selected_id.set(id);
         }
     }
+    let merged_len = merged.len();
     if merged != results.get() {
         super::paint_trace::note(
             "list-write",
@@ -632,6 +640,18 @@ pub(crate) fn commit_provider_results(
             ),
         );
         results.set(merged);
+    }
+    if super::paint_trace::enabled() {
+        let ev_paths = providers
+            .everything
+            .iter()
+            .map(|r| r.target.clone().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("|");
+        super::paint_trace::note(
+            "publish-done",
+            &format!("query={query} rows={merged_len} ev_paths={ev_paths}"),
+        );
     }
 }
 
