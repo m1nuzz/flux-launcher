@@ -838,6 +838,12 @@ pub(crate) fn register_interval(
         } else {
             // Settled tick: fire debounced slow providers at most once per
             // query generation; everything else already ran on change.
+            // A fresh show may follow a catalog reload while the query was kept
+            // (clear-query-on-activation is optional): re-ask for it so rows
+            // removed by an uninstaller disappear without editing the text.
+            if show_changed && has_query {
+                application_worker.request(sequence, next_query.clone());
+            }
             if has_query
                 && slow_providers_due(
                     now_ms,

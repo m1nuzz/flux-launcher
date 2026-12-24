@@ -6,6 +6,7 @@ mod app_hotkeys;
 mod app_identity;
 mod app_scan;
 mod app_shell;
+mod app_watch;
 mod applications;
 mod background_tasks;
 mod builtin;
