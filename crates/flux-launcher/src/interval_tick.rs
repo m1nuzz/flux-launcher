@@ -24,8 +24,9 @@ use super::shell_icon_cache::{
 };
 use super::theme_text::normalize_everything_query;
 use super::ui_constants::{
-    EVERYTHING_MIN_QUERY_LEN, ICON_SETTLE_TICKS, PLUGIN_MIN_QUERY_LEN, SEARCH_INTERVAL,
-    SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH, SLOW_PROVIDER_DEBOUNCE_MS, TYPING_QUIET_MS,
+    EVERYTHING_MIN_QUERY_LEN, EVERYTHING_MIN_REQUEST_GAP_MS, ICON_SETTLE_TICKS,
+    PLUGIN_MIN_QUERY_LEN, SEARCH_INTERVAL, SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH,
+    SLOW_PROVIDER_DEBOUNCE_MS, TYPING_QUIET_MS,
 };
 use super::update_tasks::{request_update_check, update_check_due};
 use super::visual_preview;
@@ -307,6 +308,7 @@ pub(crate) fn register_interval(
     let mut last_query_change_ms: u64 = 0;
     let mut slow_sent_sequence: u64 = 0;
     let mut everything_sent_sequence: u64 = 0;
+    let mut last_everything_request_ms: Option<u64> = None;
     let mut path_probe_sent_sequence: u64 = 0;
     let mut last_fitted_height: i32 = 0;
     let visual_preview_process = visual_preview_slot;
@@ -816,10 +818,14 @@ pub(crate) fn register_interval(
         let now_ms = search_clock.elapsed().as_millis() as u64;
         let query_changed = next_query != last_query;
         let has_query = !next_query.trim().is_empty();
+        let since_last_everything_request_ms =
+            last_everything_request_ms.map(|at| now_ms.saturating_sub(at));
         let typing_burst = everything_request_deferred(
             &last_query,
             now_ms.saturating_sub(last_query_change_ms),
+            since_last_everything_request_ms,
             SLOW_PROVIDER_DEBOUNCE_MS,
+            EVERYTHING_MIN_REQUEST_GAP_MS,
         );
         if query_changed {
             last_query = next_query.clone();
@@ -841,30 +847,6 @@ pub(crate) fn register_interval(
                 )
             {
                 slow_sent_sequence = sequence;
-                // Normally the change tick already asked; this covers a query that
-                // became eligible without changing (Everything auto-enabled while
-                // the text stood still) and a typing burst the change tick deferred
-                // until the text has been quiet for the debounce window.
-                let everything_expected_now = auto_enable_everything_for_interval.get()
-                    && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN;
-                if everything_sent_sequence != sequence && everything_expected_now {
-                    everything_sent_sequence = sequence;
-                    providers_for_interval.borrow_mut().begin_everything();
-                    super::paint_trace::note(
-                        "request-everything",
-                        &format!("query={next_query} late=true"),
-                    );
-                    everything_worker.request(sequence, normalize_everything_query(&next_query));
-                } else if !everything_expected_now {
-                    // Everything was switched off while a deferred generation
-                    // stood still: it is no longer owed, so the snapshot may
-                    // complete without an answer.
-                    let mut providers = providers_for_interval.borrow_mut();
-                    if providers.everything_deferred {
-                        providers.everything_deferred = false;
-                        providers.everything_ready = true;
-                    }
-                }
                 if next_query.trim().len() >= PLUGIN_MIN_QUERY_LEN {
                     plugin_worker.request(
                         sequence,
@@ -875,6 +857,42 @@ pub(crate) fn register_interval(
                         google_alias_for_interval.get(),
                     );
                     native_plugin_worker.request(sequence, next_query.clone());
+                }
+            }
+            // Everything is additionally rate-limited by a minimum gap between
+            // dispatches. A generation deferred by the typing burst or the gap
+            // lands here once the query is quiet and enough time has passed since
+            // the last dispatch. The check runs on every settled tick until the
+            // gap opens without re-firing plugins (gated by `slow_sent_sequence`).
+            let everything_expected_now = auto_enable_everything_for_interval.get()
+                && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN;
+            if has_query
+                && everything_sent_sequence != sequence
+                && everything_expected_now
+                && everything_settled_due(
+                    now_ms,
+                    last_query_change_ms,
+                    since_last_everything_request_ms,
+                    SLOW_PROVIDER_DEBOUNCE_MS,
+                    EVERYTHING_MIN_REQUEST_GAP_MS,
+                )
+            {
+                everything_sent_sequence = sequence;
+                last_everything_request_ms = Some(now_ms);
+                providers_for_interval.borrow_mut().begin_everything();
+                super::paint_trace::note(
+                    "request-everything",
+                    &format!("query={next_query} late=true"),
+                );
+                everything_worker.request(sequence, normalize_everything_query(&next_query));
+            } else if !has_query || !everything_expected_now {
+                // Everything was switched off (or the query cleared) while a
+                // deferred generation stood still: it is no longer owed, so the
+                // snapshot may complete without an answer.
+                let mut providers = providers_for_interval.borrow_mut();
+                if providers.everything_deferred {
+                    providers.everything_deferred = false;
+                    providers.everything_ready = true;
                 }
             }
             // Late answers were kept back while the user typed: a second publish
@@ -994,6 +1012,7 @@ pub(crate) fn register_interval(
                 );
             } else {
                 everything_sent_sequence = sequence;
+                last_everything_request_ms = Some(now_ms);
                 super::paint_trace::note("request-everything", &format!("query={next_query}"));
                 everything_worker.request(sequence, normalize_everything_query(&next_query));
             }
@@ -1239,36 +1258,93 @@ pub(crate) fn slow_providers_due(
     sent_sequence != sequence && now_ms.saturating_sub(last_change_ms) >= debounce_ms
 }
 
-/// True when a query change follows the previous one inside the debounce
-/// window: the user is in a typing burst, so Everything is not asked on this
-/// tick and the settled tick will ask once when the text stands still. The
+/// True when a query change must not dispatch Everything on this tick: either
+/// it follows the previous change inside the debounce window (a typing burst)
+/// or the last dispatch was too recent (the inter-request gap). Both hold the
+/// request back until a settled tick sees the text quiet and the gap open. The
 /// first character typed into an empty field is never a burst, and a gap at or
-/// above the window is a pause that fires immediately as before.
+/// above the window with no cooldown fires immediately.
 pub(crate) fn everything_request_deferred(
     previous_query: &str,
     gap_ms: u64,
+    since_last_request_ms: Option<u64>,
     debounce_ms: u64,
+    min_request_gap_ms: u64,
 ) -> bool {
-    !previous_query.is_empty() && gap_ms < debounce_ms
+    let burst = !previous_query.is_empty() && gap_ms < debounce_ms;
+    burst || since_last_request_ms.is_some_and(|ms| ms < min_request_gap_ms)
+}
+
+/// True when a settled tick may dispatch Everything for a deferred generation:
+/// the text has stood still for the debounce window and the minimum gap since
+/// the last dispatch has elapsed. `None` means no dispatch has happened yet.
+pub(crate) fn everything_settled_due(
+    now_ms: u64,
+    last_query_change_ms: u64,
+    since_last_request_ms: Option<u64>,
+    debounce_ms: u64,
+    min_request_gap_ms: u64,
+) -> bool {
+    now_ms.saturating_sub(last_query_change_ms) >= debounce_ms
+        && !since_last_request_ms.is_some_and(|ms| ms < min_request_gap_ms)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{everything_request_deferred, slow_providers_due, PairFollow};
+    use super::{
+        everything_request_deferred, everything_settled_due, slow_providers_due, PairFollow,
+    };
 
     #[test]
     fn everything_request_waits_out_a_typing_burst_and_fires_after_a_pause() {
         // The first character into an empty field has no previous query to be a
-        // burst with.
-        assert!(!everything_request_deferred("", 0, 150));
+        // burst with, and no prior dispatch to cool down from.
+        assert!(!everything_request_deferred("", 0, None, 150, 450));
         // Changes inside the window are a burst: defer until quiet.
-        assert!(everything_request_deferred("c", 70, 150));
-        assert!(everything_request_deferred("chat", 149, 150));
+        assert!(everything_request_deferred("c", 70, None, 150, 450));
+        assert!(everything_request_deferred("chat", 149, None, 150, 450));
         // A gap at or above the window is a pause: ask immediately.
-        assert!(!everything_request_deferred("chat", 150, 150));
-        assert!(!everything_request_deferred("chat", 400, 150));
+        assert!(!everything_request_deferred("chat", 150, None, 150, 450));
+        assert!(!everything_request_deferred("chat", 400, None, 150, 450));
         // Clock warp: same-millisecond changes still count as a burst.
-        assert!(everything_request_deferred("chat", 0, 150));
+        assert!(everything_request_deferred("chat", 0, None, 150, 450));
+        // A pause after recent dispatch still cools down, so a 250 ms/key
+        // typist cannot pay one full index scan per letter.
+        assert!(everything_request_deferred(
+            "chat",
+            250,
+            Some(250),
+            150,
+            450
+        ));
+        assert!(everything_request_deferred(
+            "chat",
+            250,
+            Some(449),
+            150,
+            450
+        ));
+        assert!(!everything_request_deferred(
+            "chat",
+            250,
+            Some(450),
+            150,
+            450
+        ));
+    }
+
+    #[test]
+    fn everything_settled_request_waits_for_quiet_and_gap() {
+        assert!(!everything_settled_due(1149, 1000, None, 150, 450));
+        assert!(everything_settled_due(1150, 1000, None, 150, 450));
+        // Quiet but still inside the inter-request gap: keep waiting.
+        assert!(!everything_settled_due(1150, 1000, Some(200), 150, 450));
+        assert!(!everything_settled_due(1200, 1000, Some(449), 150, 450));
+        // Gap open at or above the bound: dispatch.
+        assert!(everything_settled_due(1200, 1000, Some(450), 150, 450));
+        assert!(everything_settled_due(1200, 1000, Some(700), 150, 450));
+        // Clock warp saturates rather than underflowing.
+        assert!(!everything_settled_due(100, 5000, None, 150, 450));
     }
 
     #[test]
