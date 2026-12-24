@@ -68,10 +68,10 @@ pub(crate) struct ProviderResults {
     pub(crate) applications_ready: bool,
     pub(crate) everything_ready: bool,
     /// Everything is expected for this generation but the tick has not asked it
-    /// yet: the change arrived inside a fast-typing burst and the settled tick
-    /// will ask once the typing pauses. While set, applications may publish
-    /// without waiting for the file provider; `snapshot_is_complete` stays
-    /// false so the shrink hold still protects a longer list on screen.
+    /// yet: the syntax filter still has no value (`ext:`), so the settled tick
+    /// asks once the query pauses. While set, applications may publish without
+    /// waiting for the file provider; `snapshot_is_complete` stays false so the
+    /// shrink hold still protects a longer list on screen.
     pub(crate) everything_deferred: bool,
     /// Set while the user is actively typing (the tick clears it once the query has
     /// been quiet). A commit that arrives during typing for the query already on
@@ -159,8 +159,9 @@ impl ProviderResults {
         self.path_probe_pending = false;
     }
 
-    /// The tick chose to wait out a typing burst before asking Everything. The
-    /// provider is not owed yet, so applications may publish without it.
+    /// The tick chose to hold an incomplete syntax filter back until the query
+    /// pauses before asking Everything. The provider is not owed yet, so
+    /// applications may publish without it.
     pub(crate) fn defer_everything(&mut self) {
         if !self.everything_ready {
             self.everything_deferred = true;
@@ -198,9 +199,9 @@ impl ProviderResults {
         // A confirmed place is as actionable as a built-in command: without this
         // clause a path query would wait the indexer's whole round trip, and the
         // exact place would never reach the screen at all. A deferred Everything
-        // request is the same case for a typing burst: the file provider has not
-        // been asked yet, so applications must not sit behind a scan that is not
-        // running. `snapshot_is_complete` stays false until the answer lands.
+        // request is the same case: the file provider has not been asked yet, so
+        // applications must not sit behind a scan that is not running.
+        // `snapshot_is_complete` stays false until the answer lands.
         self.everything_ready
             || self.everything_deferred
             || !self.built_in.is_empty()

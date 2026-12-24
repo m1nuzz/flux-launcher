@@ -74,21 +74,20 @@ pub(crate) const LAUNCHER_FONT_FAMILY: &str = "Segoe UI Variable";
 /// poll - and can stay where it was instead of being turned into a faster heartbeat to
 /// shave a few milliseconds off typing.
 pub(crate) const SEARCH_INTERVAL: Duration = Duration::from_millis(16);
-// Slow providers (Everything/plugins/native) fire for a settled query
-// generation (Flow's SearchDelayTime default is 150ms). Measured on an 8.5M
-// item Everything index, one query costs ~0.5-0.7 s of Everything CPU whether
-// the prefix has one letter or ten: the index scan dominates, so asking on
-// every keystroke of a fast-typed word burned 4.4 s of CPU for prefixes nobody
-// reads. While changes follow each other inside this window the tick defers
-// the request and asks once when the typing pauses; a change that arrives at
-// or after the window is a pause and fires immediately. Applications always
-// stay immediate.
+// Slow providers (plugins/native) fire for a settled query generation (Flow's
+// SearchDelayTime default is 150ms). The same quiet window also releases a
+// held-back Everything query whose syntax filter has no value yet (see
+// `EVERYTHING_MIN_REQUEST_GAP_MS`). Applications, plain Everything queries and
+// complete syntax queries always stay immediate: measured on an 8.5M item
+// index, a plain query is answered locally from the trailing window and a
+// complete syntax query such as `ext:mp4` costs only its own round trip.
 pub(crate) const SLOW_PROVIDER_DEBOUNCE_MS: u64 = 150;
-/// Minimum spacing between direct Everything dispatches for syntax queries
-/// (`ext:`, `parent:`, paths) that cannot build a trailing window. Plain
-/// literal queries dispatch immediately unless a window answers them locally,
-/// so keeping the 500 ms coalescing window here removes the CPU regression
-/// against the merge-base without adding latency to the window fast path.
+/// Minimum spacing before a held-back Everything query (a syntax filter that
+/// ends at its colon with no value yet, e.g. `ext:`, or a bare drive root like
+/// `C:`) may dispatch on a settled tick. Complete queries dispatch immediately
+/// on the keystroke, and plain literal queries use the trailing-window fast
+/// path, so this cooldown only keeps an incomplete match-all scan from burning
+/// CPU while the user is still typing the rest of the token.
 pub(crate) const EVERYTHING_MIN_REQUEST_GAP_MS: u64 = 500;
 // One letter matches a large share of the index, and Everything's date sort is a
 // full sort of every match, so single-character prefixes are not sent at all.

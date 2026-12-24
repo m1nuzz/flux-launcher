@@ -821,13 +821,6 @@ pub(crate) fn register_interval(
         let has_query = !next_query.trim().is_empty();
         let since_last_everything_request_ms =
             last_everything_request_ms.map(|at| now_ms.saturating_sub(at));
-        let syntax_coalesced = everything_request_deferred(
-            &last_query,
-            now_ms.saturating_sub(last_query_change_ms),
-            since_last_everything_request_ms,
-            SLOW_PROVIDER_DEBOUNCE_MS,
-            EVERYTHING_MIN_REQUEST_GAP_MS,
-        );
         if query_changed {
             last_query = next_query.clone();
             last_query_change_ms = now_ms;
@@ -866,11 +859,12 @@ pub(crate) fn register_interval(
                     native_plugin_worker.request(sequence, next_query.clone());
                 }
             }
-            // Everything is additionally rate-limited by a minimum gap between
-            // dispatches. A generation deferred by the typing burst or the gap
-            // lands here once the query is quiet and enough time has passed since
-            // the last dispatch. The check runs on every settled tick until the
-            // gap opens without re-firing plugins (gated by `slow_sent_sequence`).
+            // A syntax filter that had no value yet was held back on its change
+            // tick. It lands here once the query is quiet and enough time has
+            // passed since the last dispatch, so the match-all scan is paid at
+            // most once when the user actually stops at the colon. The check
+            // runs on every settled tick until the gap opens without re-firing
+            // plugins (gated by `slow_sent_sequence`).
             let everything_expected_now = auto_enable_everything_for_interval.get()
                 && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN;
             let everything_local_exact_now =
@@ -1060,18 +1054,23 @@ pub(crate) fn register_interval(
                         "everything-window-hit",
                         &format!("query={norm_q}"),
                     );
-                } else if !is_plain_ascii_query(&norm_q) && syntax_coalesced {
-                    // Syntax queries build no window, so burst coalescing saves
-                    // full index scans without costing any window fast path.
+                } else if !is_plain_ascii_query(&norm_q) && everything_query_incomplete(&norm_q) {
+                    // A filter that stops at its colon (`ext:`, `parent:`) has
+                    // no value yet and Everything treats it as a match-all
+                    // scan: hold it until the query pauses instead of paying
+                    // that scan on the way to the next keystroke. A complete
+                    // syntax query (`ext:mp4`, `parent:src`) dispatches at once
+                    // so typing `.mp4` stays as fast as a plain search.
                     providers.defer_everything();
                     super::paint_trace::note(
                         "request-everything-deferred",
                         &format!("query={next_query}"),
                     );
                 } else {
-                    // One direct Everything query per plain keystroke, fetching
-                    // a 1024-row window so the following keystroke can often be
-                    // served locally in ~1 ms.
+                    // Plain queries fetch a 1024-row window so the following
+                    // keystroke can often be served locally in ~1 ms; complete
+                    // syntax queries need only their own 16-row round trip.
+                    // Either way the request goes out on the keystroke.
                     everything_sent_sequence = sequence;
                     last_everything_request_ms = Some(now_ms);
                     providers.begin_everything();
@@ -1289,21 +1288,15 @@ pub(crate) fn slow_providers_due(
     sent_sequence != sequence && now_ms.saturating_sub(last_change_ms) >= debounce_ms
 }
 
-/// True when a query change must not dispatch Everything on this tick: either
-/// it follows the previous change inside the debounce window (a typing burst)
-/// or the last dispatch was too recent (the inter-request gap). Both hold the
-/// request back until a settled tick sees the text quiet and the gap open. The
-/// first character typed into an empty field is never a burst, and a gap at or
-/// above the window with no cooldown fires immediately.
-pub(crate) fn everything_request_deferred(
-    previous_query: &str,
-    gap_ms: u64,
-    since_last_request_ms: Option<u64>,
-    debounce_ms: u64,
-    min_request_gap_ms: u64,
-) -> bool {
-    let burst = !previous_query.is_empty() && gap_ms < debounce_ms;
-    burst || since_last_request_ms.is_some_and(|ms| ms < min_request_gap_ms)
+/// True when a normalized syntax query has a filter token that ends at its
+/// colon (`ext:`, `parent:`, `dm:`, or a bare drive root such as `C:`). An
+/// empty filter value turns into a match-all scan in Everything, which is the
+/// expensive case worth holding back until the query pauses; a complete syntax
+/// query must not wait, or typing `.mp4` (`ext:mp4`) would fall behind a plain
+/// query. Any such token counts, so `ext: mp4` is held too, not only a colon
+/// at the very end of the text.
+pub(crate) fn everything_query_incomplete(query: &str) -> bool {
+    query.split_whitespace().any(|token| token.ends_with(':'))
 }
 
 /// True when a settled tick may dispatch Everything for a deferred generation:
@@ -1323,45 +1316,31 @@ pub(crate) fn everything_settled_due(
 #[cfg(test)]
 mod tests {
     use super::{
-        everything_request_deferred, everything_settled_due, slow_providers_due, PairFollow,
+        everything_query_incomplete, everything_settled_due, slow_providers_due, PairFollow,
     };
 
     #[test]
-    fn everything_request_waits_out_a_typing_burst_and_fires_after_a_pause() {
-        // The first character into an empty field has no previous query to be a
-        // burst with, and no prior dispatch to cool down from.
-        assert!(!everything_request_deferred("", 0, None, 150, 450));
-        // Changes inside the window are a burst: defer until quiet.
-        assert!(everything_request_deferred("c", 70, None, 150, 450));
-        assert!(everything_request_deferred("chat", 149, None, 150, 450));
-        // A gap at or above the window is a pause: ask immediately.
-        assert!(!everything_request_deferred("chat", 150, None, 150, 450));
-        assert!(!everything_request_deferred("chat", 400, None, 150, 450));
-        // Clock warp: same-millisecond changes still count as a burst.
-        assert!(everything_request_deferred("chat", 0, None, 150, 450));
-        // A pause after recent dispatch still cools down, so a 250 ms/key
-        // typist cannot pay one full index scan per letter.
-        assert!(everything_request_deferred(
-            "chat",
-            250,
-            Some(250),
-            150,
-            450
-        ));
-        assert!(everything_request_deferred(
-            "chat",
-            250,
-            Some(449),
-            150,
-            450
-        ));
-        assert!(!everything_request_deferred(
-            "chat",
-            250,
-            Some(450),
-            150,
-            450
-        ));
+    fn incomplete_syntax_filters_are_held_until_they_get_a_value() {
+        // A filter token ending at its colon has no value yet: Everything reads
+        // it as a match-all scan, so it waits for the settled tick. A bare
+        // drive root (`C:`, `path:c:`) is equally broad and is held the same way.
+        assert!(everything_query_incomplete("ext:"));
+        assert!(everything_query_incomplete("parent:"));
+        assert!(everything_query_incomplete("ext:mp4 dm:"));
+        assert!(everything_query_incomplete("ext: mp4"));
+        assert!(everything_query_incomplete("size:  "));
+        assert!(everything_query_incomplete("C:"));
+        assert!(everything_query_incomplete("path:c:"));
+        // A complete filter dispatches immediately, including `.mp4`'s
+        // normalized form and wildcard queries.
+        assert!(!everything_query_incomplete("ext:mp4"));
+        assert!(!everything_query_incomplete("ext:mp4 "));
+        assert!(!everything_query_incomplete("parent:src"));
+        assert!(!everything_query_incomplete("path:c:\\windows"));
+        assert!(!everything_query_incomplete("dm:2026"));
+        assert!(!everything_query_incomplete("*.dll"));
+        assert!(!everything_query_incomplete("\"C:\\Program Files\""));
+        assert!(!everything_query_incomplete(""));
     }
 
     #[test]
