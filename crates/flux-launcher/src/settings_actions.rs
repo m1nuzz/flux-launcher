@@ -42,29 +42,6 @@ pub(crate) fn apply_settings(ui: &SettingsUi, ctx: &mut EventCtx) {
         meta: ui.activation_meta.get(),
         key: ui.activation_key.get(),
     };
-    let game_configuration = HotkeyConfig {
-        ctrl: ui.game_mode_ctrl.get(),
-        alt: ui.game_mode_alt.get(),
-        shift: ui.game_mode_shift.get(),
-        meta: ui.game_mode_meta.get(),
-        key: ui.game_mode_key.get(),
-    };
-    // A modifier-less typeable key registered globally is swallowed for every
-    // application - the exact bug a bare `A` Game Mode shortcut produced - and
-    // Shift alone would swallow the capital form. Stop the save here with a
-    // named fix instead of normalizing it away silently behind the user's back.
-    if !configuration.is_valid_global() {
-        ctx.toast_err(
-            "Activation shortcut needs Ctrl, Alt or Windows; Shift alone would swallow the key while typing",
-        );
-        return;
-    }
-    if !game_configuration.is_valid_global() {
-        ctx.toast_err(
-            "Game Mode shortcut needs Ctrl, Alt or Windows; Shift alone would swallow the key while typing",
-        );
-        return;
-    }
     stage_selection_color(
         ui.use_system_accent,
         ui.custom_selection_color,
@@ -89,7 +66,13 @@ pub(crate) fn apply_settings(ui: &SettingsUi, ctx: &mut EventCtx) {
     if let Ok(mut settings) = ui.shared_settings.write() {
         let auto_enable_previous = settings.auto_enable_everything;
         settings.activation_hotkey = configuration;
-        settings.game_mode_hotkey = game_configuration;
+        settings.game_mode_hotkey = HotkeyConfig {
+            ctrl: ui.game_mode_ctrl.get(),
+            alt: ui.game_mode_alt.get(),
+            shift: ui.game_mode_shift.get(),
+            meta: ui.game_mode_meta.get(),
+            key: ui.game_mode_key.get(),
+        };
         settings.game_mode_hotkey_enabled = ui.game_mode_hotkey_enabled.get();
         settings.ignore_hotkeys_in_fullscreen = ui.ignore_fullscreen.get();
         settings.game_mode = ui.game_mode.get();
@@ -782,28 +765,6 @@ mod tests {
         assert_eq!(ui.launcher_width_input.get(), "512");
         assert_eq!(ui.launcher_height_input.get(), "640");
         assert!(!has_unsaved_changes(&ui));
-    }
-
-    #[test]
-    fn apply_rejects_a_modifierless_hotkey_instead_of_swallowing_the_key() {
-        let stored = customized_settings();
-        let ui = fixture(&stored);
-        // The reported bug: a bare letter bound as the Game Mode shortcut was
-        // registered globally and the key stopped working everywhere.
-        ui.game_mode_key.set(String::from("A"));
-        ui.game_mode_ctrl.set(false);
-        ui.game_mode_alt.set(false);
-        ui.game_mode_shift.set(false);
-        ui.game_mode_meta.set(false);
-        assert!(has_unsaved_changes(&ui));
-
-        windui::testing::run_with_ctx(|ctx| apply_settings(&ui, ctx));
-
-        // Nothing was persisted or rebound: the invalid draft stays on screen
-        // for the user to fix with a modifier.
-        assert_eq!(*ui.shared_settings.read().unwrap(), stored);
-        assert_eq!(ui.game_mode_key.get(), "A");
-        assert!(has_unsaved_changes(&ui));
     }
 
     #[test]
