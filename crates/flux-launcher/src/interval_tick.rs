@@ -879,6 +879,7 @@ pub(crate) fn register_interval(
                     !providers.everything.is_empty()
                         || !providers.everything_ready
                         || providers.everything_local_exact
+                        || !providers.everything_windows.is_empty()
                 };
                 if auto_enable_turned_off || needs_off_cleanup {
                     let mut providers = providers_for_interval.borrow_mut();
@@ -1092,6 +1093,11 @@ pub(crate) fn register_interval(
             let mut providers = providers_for_interval.borrow_mut();
             providers.reset(sequence, built_in_results.clone(), everything_expected);
             pending_everything = None;
+            if !auto_enable_now {
+                // An OFF transition can land on the same tick as a keystroke;
+                // clear cached windows here too, not only in the settled tick.
+                providers.everything_windows.clear();
+            }
             if everything_expected {
                 let norm_q = normalize_everything_query(&next_query);
                 if let Some(rows) = providers.everything_windows.exact_results(&norm_q) {

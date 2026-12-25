@@ -361,8 +361,15 @@ fn query_everything(
     };
 
     let query = request.query.clone();
-    let query_lower = query.to_lowercase();
-    let keep_window = is_plain_ascii_query(&query_lower);
+    // Validate the raw query sent to Everything before any case folding: Unicode
+    // `to_lowercase()` maps e.g. Kelvin sign `K` to ASCII `k`, which would let a
+    // non-ASCII query build a window keyed under a different plain-ASCII base.
+    let keep_window = is_plain_ascii_query(&query);
+    let query_lower = if keep_window {
+        query.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
     // Plain queries fetch a small trailing window in Everything's own order.
     // The IPC scan cost is dominated by sorting and counting all matches, so
     // 1024 rows costs about 1 ms more than 16 while letting the next keystroke

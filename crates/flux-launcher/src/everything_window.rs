@@ -174,9 +174,15 @@ impl EverythingWindow {
     /// `self.base`) drawn from this window, or `None` when the window cannot
     /// prove completeness for `q`. Callers must ensure `self` has not expired.
     pub(crate) fn exact_results_for(&self, q: &str) -> Option<Vec<SearchResult>> {
-        let q_lower = q.to_lowercase();
+        // Validate the raw query before folding: Unicode lowercase would turn
+        // `Kelvin` into plain ASCII `kelvin` and let a non-ASCII query certify
+        // against a window that Everything built for a different literal.
+        if !is_plain_ascii_query(q) {
+            return None;
+        }
+        let q_lower = q.to_ascii_lowercase();
         let q = q_lower.as_str();
-        if !is_plain_ascii_query(q) || !q.starts_with(&self.base) {
+        if !q.starts_with(&self.base) {
             return None;
         }
         // Filter in window order: rows are already in Everything's result
@@ -258,6 +264,10 @@ impl EverythingWindowCache {
 
     pub(crate) fn clear(&mut self) {
         self.windows.clear();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.windows.is_empty()
     }
 
     pub(crate) fn exact_results(&self, query: &str) -> Option<Vec<SearchResult>> {
@@ -605,6 +615,26 @@ mod tests {
         let w = EverythingWindow::from_display_rows(String::from("re"), benign, false)
             .expect("non-empty fixture");
         assert!(w.exact_results_for("report").is_some());
+    }
+
+    #[test]
+    fn non_ascii_query_lowercasing_to_ascii_is_rejected_before_folding() {
+        // `Kelvin` lowercases to ASCII `kelvin` under Unicode rules, but the
+        // window base was built for the literal sent to Everything. A raw
+        // non-ASCII query must never certify against a plain-ASCII base.
+        let rows = vec![(String::from("kelvin.txt"), String::from("C:\\dir"), 10u64)];
+        let w = EverythingWindow::from_display_rows(String::from("kelvin"), rows, true)
+            .expect("non-empty fixture");
+        assert!(w.exact_results_for("Kelvin").is_none());
+        assert!(w.exact_results_for("KELVIN").is_some());
+        // Empty complete window must not certify a non-ASCII spelling either.
+        let empty = EverythingWindow::from_display_rows(String::from("kelvin"), Vec::new(), true)
+            .expect("empty fixture");
+        assert!(empty.exact_results_for("Kelvin").is_none());
+        assert_eq!(
+            empty.exact_results_for("kelvin").map(|rows| rows.len()),
+            Some(0)
+        );
     }
 
     #[test]
