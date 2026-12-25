@@ -85,6 +85,34 @@ pub struct HotkeyConfig {
     pub key: String,
 }
 
+impl HotkeyConfig {
+    /// True when this combination may be registered as a global hotkey.
+    ///
+    /// `RegisterHotKey` swallows the combination system-wide, so a
+    /// modifier-less letter, digit or Space would make that key unusable for
+    /// typing in every application - and Shift alone would swallow its shifted
+    /// form (Shift+A kills the capital letter), so a typeable key needs Ctrl,
+    /// Alt or Win. The function row never carries text, so F1-F24 may stand
+    /// alone with or without Shift.
+    pub fn is_valid_global(&self) -> bool {
+        if self.ctrl || self.alt || self.meta {
+            return true;
+        }
+        function_hotkey_code(&self.key).is_some()
+    }
+}
+
+/// The virtual-key code behind an `F1`-`F24` name, or `None`.
+fn function_hotkey_code(value: &str) -> Option<u32> {
+    let number = value
+        .trim()
+        .to_ascii_uppercase()
+        .strip_prefix('F')?
+        .parse::<u32>()
+        .ok()?;
+    (1..=24).contains(&number).then_some(0x70 + number - 1)
+}
+
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
@@ -322,8 +350,12 @@ impl Settings {
         self.launcher_height = self
             .launcher_height
             .clamp(MIN_LAUNCHER_HEIGHT, MAX_LAUNCHER_HEIGHT);
-        if self.activation_hotkey.key.trim().is_empty() {
+        if self.activation_hotkey.key.trim().is_empty() || !self.activation_hotkey.is_valid_global()
+        {
             self.activation_hotkey = HotkeyConfig::default();
+        }
+        if self.game_mode_hotkey.key.trim().is_empty() || !self.game_mode_hotkey.is_valid_global() {
+            self.game_mode_hotkey = default_game_mode_hotkey();
         }
         self.obsidian_alias = self.obsidian_alias.trim().to_owned();
         if self.obsidian_alias.is_empty() {
@@ -812,6 +844,104 @@ mod tests {
         assert_eq!(settings.google_alias, "g");
         assert_eq!(settings.monitor_preference, MonitorPreference::Cursor);
         assert_eq!(settings.smooth_caret_duration_ms, DEFAULT_CARET_DURATION_MS);
+    }
+
+    #[test]
+    fn only_the_function_row_makes_a_modifierless_global_hotkey() {
+        let bare = |key: &str| HotkeyConfig {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+            key: String::from(key),
+        };
+        // A modifier-less typeable key registered globally is swallowed for
+        // every application, so it is never valid.
+        assert!(!bare("A").is_valid_global());
+        assert!(!bare("5").is_valid_global());
+        assert!(!bare("Space").is_valid_global());
+        assert!(!bare("Numpad5").is_valid_global());
+        // Shift alone is not enough either: it would swallow the capital form
+        // of the letter (Shift+A) in every application.
+        let mut shift_a = bare("A");
+        shift_a.shift = true;
+        assert!(!shift_a.is_valid_global());
+        // The function row is never typed as text, so it may stand alone, with
+        // Shift, and in either case of the stored spelling.
+        assert!(bare("F12").is_valid_global());
+        assert!(bare("F1").is_valid_global());
+        assert!(bare("f9").is_valid_global());
+        let mut shift_f12 = bare("F12");
+        shift_f12.shift = true;
+        assert!(shift_f12.is_valid_global());
+        assert!(!bare("F25").is_valid_global());
+        // Ctrl, Alt or Win make a typeable key valid again.
+        let mut modified = bare("A");
+        modified.ctrl = true;
+        assert!(modified.is_valid_global());
+        let mut ctrl_space = bare("Space");
+        ctrl_space.meta = true;
+        assert!(ctrl_space.is_valid_global());
+    }
+
+    #[test]
+    fn normalize_replaces_modifierless_typeable_hotkeys_with_defaults() {
+        // The reported bug: a bare letter bound as the Game Mode shortcut
+        // swallowed that key system-wide until the settings file was fixed.
+        let mut settings = Settings {
+            game_mode_hotkey: HotkeyConfig {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: false,
+                key: String::from("A"),
+            },
+            activation_hotkey: HotkeyConfig {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: false,
+                key: String::from("Space"),
+            },
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.game_mode_hotkey, default_game_mode_hotkey());
+        assert_eq!(settings.activation_hotkey, HotkeyConfig::default());
+
+        // A bare function key is a legitimate global hotkey and survives.
+        settings.game_mode_hotkey = HotkeyConfig {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+            key: String::from("F9"),
+        };
+        settings.normalize();
+        assert_eq!(settings.game_mode_hotkey.key, String::from("F9"));
+
+        // A Shift-only typeable key is the same bug one modifier away.
+        settings.game_mode_hotkey = HotkeyConfig {
+            ctrl: false,
+            alt: false,
+            shift: true,
+            meta: false,
+            key: String::from("A"),
+        };
+        settings.normalize();
+        assert_eq!(settings.game_mode_hotkey, default_game_mode_hotkey());
+
+        // A hand-edited empty key with a modifier parses as Space downstream,
+        // so it goes back to the default instead.
+        settings.game_mode_hotkey = HotkeyConfig {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            meta: false,
+            key: String::new(),
+        };
+        settings.normalize();
+        assert_eq!(settings.game_mode_hotkey, default_game_mode_hotkey());
     }
 
     #[test]
