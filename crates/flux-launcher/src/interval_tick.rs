@@ -818,6 +818,7 @@ pub(crate) fn register_interval(
         let auto_enable_now = auto_enable_everything_for_interval.get();
         let auto_enable_previous = last_auto_enable_everything;
         let auto_enable_turned_on = auto_enable_now && !auto_enable_previous;
+        let auto_enable_turned_off = auto_enable_previous && !auto_enable_now;
         last_auto_enable_everything = auto_enable_now;
         let query_changed = next_query != last_query;
         let has_query = !next_query.trim().is_empty();
@@ -868,6 +869,27 @@ pub(crate) fn register_interval(
             // a double send on the same tick as a re-enable catch-up.
             if !auto_enable_now {
                 pending_everything = None;
+                // An OFF state must not keep `everything_ready = false` for a
+                // cancelled dispatch that will never get a worker response, nor
+                // keep stale Everything rows that Apply/refresh merges or a
+                // later OFF->ON cycle mistakes for a fresh exact answer.
+                // Idempotent: subsequent OFF ticks skip once fields are clean.
+                let needs_off_cleanup = {
+                    let providers = providers_for_interval.borrow();
+                    !providers.everything.is_empty()
+                        || !providers.everything_ready
+                        || providers.everything_local_exact
+                };
+                if auto_enable_turned_off || needs_off_cleanup {
+                    let mut providers = providers_for_interval.borrow_mut();
+                    providers.everything_windows.clear();
+                    if needs_off_cleanup {
+                        providers.everything.clear();
+                        providers.everything_ready = true;
+                        providers.everything_local_exact = false;
+                        providers.pending_publish = true;
+                    }
+                }
             }
             let due_everything = if auto_enable_now && !auto_enable_turned_on {
                 pending_everything
@@ -959,6 +981,7 @@ pub(crate) fn register_interval(
             let probe_gate_opened =
                 providers.path_probe_budget_spent(now_ms) && providers.core_ready();
             if (providers.pending_publish
+                && providers.core_ready()
                 && (query_is_quiet || providers.everything_local_exact))
                 || probe_gate_opened
             {

@@ -158,6 +158,7 @@ fn silent_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+#[cfg(windows)]
 fn everything_process_running() -> bool {
     let Ok(output) = silent_command("tasklist")
         .args(["/FI", "IMAGENAME eq Everything.exe", "/FO", "CSV", "/NH"])

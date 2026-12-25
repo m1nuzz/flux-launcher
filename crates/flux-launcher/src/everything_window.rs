@@ -185,10 +185,12 @@ impl EverythingWindow {
         // still might match under Everything, so it refuses certification until
         // 16 definite matches have already been found ahead of it.
         let mut matched: Vec<&WindowEntry> = Vec::with_capacity(MAX_RESULTS);
-        for entry in &self.entries {
+        let mut cutoff_idx = None;
+        for (index, entry) in self.entries.iter().enumerate() {
             if self.slice(entry.name).contains(q) {
                 matched.push(entry);
                 if matched.len() == MAX_RESULTS {
+                    cutoff_idx = Some(index);
                     break;
                 }
             } else if entry.opaque {
@@ -201,19 +203,21 @@ impl EverythingWindow {
             // real top-16 is unknown unless the window holds every match.
             return None;
         }
-        if let (false, Some(sixteenth)) = (self.complete, matched.get(MAX_RESULTS - 1)) {
+        if let Some(cutoff_idx) = cutoff_idx {
+            let cutoff_stamp = self.entries[cutoff_idx].date_modified;
             // A tie group at the cutoff can be split or reordered by Everything's
-            // parallel date-merge depending on the query. Refuse certification
-            // whenever the 16th match's timestamp equals the window's last row,
-            // or an unmodelled opaque row sits beyond the 16th match with a
-            // timestamp at least as new as that cutoff.
-            let after_cutoff_tie = self
-                .entries
-                .iter()
-                .any(|entry| entry.opaque && entry.date_modified >= sixteenth.date_modified);
-            if sixteenth.date_modified == self.entries.last().map_or(0, |last| last.date_modified)
-                || after_cutoff_tie
-            {
+            // parallel date-merge depending on the query. Refuse whenever a row
+            // after the 16th match inside the window could also match with a
+            // timestamp >= cutoff — even if strictly older rows follow it — or
+            // (for a non-complete window) when the window tail itself shares the
+            // cutoff timestamp so rows beyond the window may tie.
+            let cutoff_tie_inside = self.entries[cutoff_idx + 1..].iter().any(|entry| {
+                entry.date_modified >= cutoff_stamp
+                    && (entry.opaque || self.slice(entry.name).contains(q))
+            });
+            let outside_window_tie = !self.complete
+                && cutoff_stamp == self.entries.last().map_or(0, |last| last.date_modified);
+            if cutoff_tie_inside || outside_window_tie {
                 return None;
             }
         }
@@ -552,6 +556,55 @@ mod tests {
                 .len(),
             16
         );
+    }
+
+    #[test]
+    fn cutoff_tie_inside_window_before_older_rows_is_not_certified() {
+        // 15 newer matches, then two 16th/17th matches sharing timestamp 5000,
+        // followed by older non-matching `re_` rows (stamps 4999..).
+        // The tie group straddles position 16 inside the window, so the 17th
+        // match could displace the 16th in Everything's own answer.
+        let mut rows: Vec<(String, String, u64)> = (0..15)
+            .map(|i| {
+                (
+                    format!("report_a{i:02}.txt"),
+                    String::from("C:\\dir"),
+                    10_000 - i as u64,
+                )
+            })
+            .collect();
+        rows.push((
+            String::from("report_16a.txt"),
+            String::from("C:\\dir"),
+            5000,
+        ));
+        rows.push((
+            String::from("report_17b.txt"),
+            String::from("C:\\dir"),
+            5000,
+        ));
+        for i in 0..20 {
+            rows.push((
+                format!("re_misc_{i:02}.txt"),
+                String::from("C:\\dir"),
+                4999 - i as u64,
+            ));
+        }
+        for complete in [false, true] {
+            let w = EverythingWindow::from_display_rows(String::from("re"), rows.clone(), complete)
+                .expect("non-empty fixture");
+            assert!(
+                w.exact_results_for("report").is_none(),
+                "tie across 16th match must refuse (complete={complete})"
+            );
+        }
+        // A non-matching row with the same timestamp after position 16 cannot
+        // displace the 16th match, so certification stays allowed.
+        let mut benign = rows.clone();
+        benign[16] = (String::from("other_17.txt"), String::from("C:\\dir"), 5000);
+        let w = EverythingWindow::from_display_rows(String::from("re"), benign, false)
+            .expect("non-empty fixture");
+        assert!(w.exact_results_for("report").is_some());
     }
 
     #[test]

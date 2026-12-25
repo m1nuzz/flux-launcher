@@ -297,6 +297,9 @@ pub(crate) fn spawn_everything_pipeline(
             }
             providers.everything_ready = true;
             providers.everything_local_exact = false;
+            // Cached windows from before an IPC failure/service restart must
+            // not certify later queries on stale index contents.
+            providers.everything_windows.clear();
             if everything_installed_for_response.get() {
                 everything_status_for_response.set(String::from(
                     "Everything is installed but its local IPC is unavailable",
@@ -315,10 +318,13 @@ pub(crate) fn spawn_everything_pipeline(
         let mut providers = providers_for_everything.borrow_mut();
         // Cache this query's trailing window even if a newer keystroke has
         // already superseded it: that next query may be a plain extension and
-        // can be answered from this window in ~1 ms.
+        // can be answered from this window in ~1 ms. Skip if the user has since
+        // cleared the field (which intentionally cleared the cache).
         let has_window = response.window.is_some();
-        if let Some(window) = response.window {
-            providers.everything_windows.insert(window);
+        if !current_query.trim().is_empty() {
+            if let Some(window) = response.window {
+                providers.everything_windows.insert(window);
+            }
         }
         if providers.sequence != current_seq
             || response.sequence != current_seq
