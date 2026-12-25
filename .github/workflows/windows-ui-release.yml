@@ -208,9 +208,22 @@ jobs:
           body: |
             Flux Launcher ${{ inputs.release_tag }} (${{ inputs.release_channel }}).
 
-            ${{ inputs.release_channel == 'beta' && 'This is a beta build for manual testing. Stable automatic updates ignore prereleases.' || 'Stable build for normal automatic updates and WinGet distribution.' }}
+            ${{ inputs.release_channel == 'beta' && 'This is a beta build for manual testing. Stable automatic updates ignore prereleases; betas are not submitted to WinGet.' || 'Stable build for normal automatic updates and WinGet distribution.' }}
 
-            Full release notes (what changed, validation, known limitations, downloads, and verification steps) are published with this release.
+            ## Downloads
+
+            - Installer (Windows 11 x64): `FluxLauncher-Setup.exe`, attached to this release.
+            - Portable executable: `FluxLauncher-Portable.exe`, attached to this release.
+
+            ## What changed, validation, and known limitations
+
+            Release-specific notes must be written or manually corrected before delivery, stating what changed, what was tested, and known limitations.
+
+            ## Verification
+
+            1. Install the setup executable or run the portable build on Windows 11 x64.
+            2. Verify Alt+Space activation, search focus, Everything status, result-row icons, and tray-resident startup.
+            3. For stable releases, verify automatic updates and installer/uninstall behavior.
           files: |
             ./artifacts/windows-ui-release/package/FluxLauncher-Setup.exe
             ./artifacts/windows-ui-release/package/FluxLauncher-Portable.exe
