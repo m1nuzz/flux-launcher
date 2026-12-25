@@ -1,7 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 
-use flux_core::SearchResult;
+use flux_core::{ResultSource, SearchResult, Settings};
 use windui::app::WindowSizeHandle;
 use windui::core::{ClickFn, EventCtx, Widget};
 use windui::event::{Event, MouseButton, PointerKind};
@@ -27,6 +28,8 @@ pub(crate) fn needs_reveal_on_build(selected: bool, index: Option<usize>) -> boo
 pub(crate) struct ResultRowAnchor {
     pub(crate) result_id: String,
     pub(crate) title: String,
+    pub(crate) result_source: ResultSource,
+    pub(crate) settings: Arc<RwLock<Settings>>,
     pub(crate) title_doc_signal: Signal<RichDoc>,
     pub(crate) trailing_signal: Signal<String>,
     pub(crate) selected_id: Signal<String>,
@@ -90,8 +93,17 @@ impl Widget for ResultRowAnchor {
         let query_changed = self.last_query != query;
         let scroll_requested = self.scroll_pending.get();
         if selection_changed || query_changed {
+            let highlight_query = crate::title_highlight_query(
+                &self.result_source,
+                &query,
+                &self
+                    .settings
+                    .read()
+                    .map(|settings| settings.clone())
+                    .unwrap_or_default(),
+            );
             self.title_doc_signal
-                .set(crate::title_match_doc(&self.title, &query));
+                .set(crate::title_match_doc(&self.title, &highlight_query));
             self.trailing_signal.set(if selected {
                 String::from("↵")
             } else {

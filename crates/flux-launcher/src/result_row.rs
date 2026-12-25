@@ -131,7 +131,15 @@ pub(crate) fn result_row(
         selected,
         rows_refresh.with(|rows| rows.iter().position(|row| row.id == id)),
     );
-    let title_doc_signal = signal(title_match_doc(&title, &query.get()));
+    let highlight_query = crate::title_highlight_query(
+        &result_for_actions.source,
+        &query.get(),
+        &settings
+            .read()
+            .map(|settings| settings.clone())
+            .unwrap_or_default(),
+    );
+    let title_doc_signal = signal(title_match_doc(&title, &highlight_query));
     let trailing_signal = signal(if selected {
         String::from("↵")
     } else {
@@ -141,6 +149,8 @@ pub(crate) fn result_row(
         .widget(ResultRowAnchor {
             result_id: id.clone(),
             title: title.clone(),
+            result_source: result_for_actions.source.clone(),
+            settings: Arc::clone(&settings),
             title_doc_signal,
             trailing_signal,
             selected_id,
