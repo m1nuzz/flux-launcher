@@ -12,7 +12,7 @@ use windui::render::Canvas;
 use windui::style::Style;
 
 use super::applications::resolve_bare_executable_path;
-use super::launcher_icons::bundled_icon_rgba;
+use super::icon_images::row_icon_image;
 use super::plugins::{execute_async, plugin_action_opens, PluginAction};
 use super::provider_snapshot::ProviderResults;
 use super::result_actions::{actions_for_result, arm_recycle_confirmation, ActionItem};
@@ -21,8 +21,8 @@ use super::ui_constants::{
     LAUNCHER_FONT_FAMILY, RESULT_ROW_HEIGHT, SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH,
 };
 use super::{
-    launch, record_file_pick_for_open, record_launch, record_query_history, request_shell_icon,
-    result_launch_target, title_match_doc, trace_result_icon_probe,
+    launch, record_file_pick_for_open, record_launch, record_query_history, result_launch_target,
+    title_match_doc, trace_result_icon_probe,
 };
 
 #[derive(Default)]
@@ -103,8 +103,7 @@ pub(crate) fn result_row(
         _ if subtitle.contains("Application") => (String::from("◉"), LAUNCHER_FONT_FAMILY),
         _ => (String::from("▣"), LAUNCHER_FONT_FAMILY),
     };
-    let icon =
-        bundled_icon_rgba(&id).or_else(|| icon_target.as_deref().and_then(request_shell_icon));
+    let icon = row_icon_image(&id, icon_target.as_deref());
     let actions = actions_for_result(&result_for_actions, &plugin_actions.borrow());
     trace_result_icon_probe(
         &title,

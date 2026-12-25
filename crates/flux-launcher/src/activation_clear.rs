@@ -36,6 +36,7 @@ pub(crate) fn clear_query_for_activation(
 ) {
     query.set(String::new());
     query_caret_position.set(0);
+    super::shell_icon_cache::shell_icon_worker().begin_result_list();
     results.set(Vec::new());
     selected_id.set(String::new());
     selected_index.set(0);

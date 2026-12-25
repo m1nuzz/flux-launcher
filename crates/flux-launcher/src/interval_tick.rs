@@ -1258,6 +1258,7 @@ pub(crate) fn register_interval(
                 // themselves behind the quiet window.
                 providers.published_query = next_query.clone();
                 providers.published_providers = false;
+                super::shell_icon_cache::shell_icon_worker().begin_result_list();
                 results_for_interval.set(built_in_results);
             }
         }

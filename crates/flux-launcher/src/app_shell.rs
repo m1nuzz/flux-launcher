@@ -255,6 +255,7 @@ pub(crate) fn run_launcher(
                 }
                 if clear_query {
                     query.set(String::new());
+                    super::shell_icon_cache::shell_icon_worker().begin_result_list();
                     results.set(Vec::new());
                     selected_id.set(String::new());
                     selected_index.set(0);

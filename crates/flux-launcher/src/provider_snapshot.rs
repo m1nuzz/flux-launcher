@@ -613,6 +613,7 @@ pub(crate) fn commit_provider_results(
                 selected_index.get()
             ),
         );
+        super::shell_icon_cache::shell_icon_worker().begin_result_list();
         results.set(merged);
     }
     if super::paint_trace::enabled() {
@@ -771,6 +772,7 @@ pub(crate) fn refresh_merged_results(
     providers.published_query = query.get();
     providers.pending_publish = false;
     drop(providers);
+    super::shell_icon_cache::shell_icon_worker().begin_result_list();
     results.set(merged);
 }
 

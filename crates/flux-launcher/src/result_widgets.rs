@@ -495,33 +495,35 @@ impl ResultIconView {
         target: Option<String>,
         fallback: String,
         fallback_font: &'static str,
-        initial_rgba: Option<Vec<u8>>,
+        initial_image: Option<Image>,
         refresh_generation: Signal<u64>,
     ) -> Self {
-        let image = initial_rgba
-            .as_deref()
-            .and_then(|rgba| Image::from_rgba(32, 32, rgba).ok());
         Self {
             target,
             fallback,
             fallback_font,
             refresh_generation,
             last_generation: refresh_generation.get(),
-            image,
+            image: initial_image,
         }
     }
 
-    fn refresh_cached_image(&mut self) {
+    /// Only rows still showing a placeholder look up the cache when a batch of
+    /// icons settles. An icon for one target never changes within a session, so
+    /// rebuilding a decoded `Image` for an already-painted row would only churn
+    /// the renderer's GPU bitmap cache.
+    fn refresh_cached_image(&mut self) -> bool {
+        if self.image.is_some() {
+            return false;
+        }
         let Some(target) = self.target.as_deref() else {
-            return;
+            return false;
         };
-        #[cfg(windows)]
-        let rgba = crate::shell_icon_cache_lookup(target).flatten();
-        #[cfg(not(windows))]
-        let rgba: Option<Vec<u8>> = None;
-        self.image = rgba
-            .as_deref()
-            .and_then(|bytes| Image::from_rgba(32, 32, bytes).ok());
+        let Some(image) = crate::icon_images::cached_shell_image(target) else {
+            return false;
+        };
+        self.image = Some(image);
+        true
     }
 }
 
@@ -571,8 +573,9 @@ impl Widget for ResultIconView {
             return;
         }
         self.last_generation = generation;
-        self.refresh_cached_image();
-        ctx.mark_dirty();
+        if self.refresh_cached_image() {
+            ctx.mark_dirty();
+        }
     }
 
     fn on_event(&mut self, _ctx: &mut EventCtx, _event: &Event) -> bool {
@@ -586,17 +589,21 @@ mod tests {
     use crate::ui_constants::LAUNCHER_FONT_FAMILY;
 
     #[test]
-    fn result_icon_view_accepts_valid_cached_rgba_and_keeps_placeholder_on_miss() {
+    fn result_icon_view_accepts_a_cached_image_and_keeps_placeholder_on_miss() {
         let generation = windui::prelude::signal(0_u64);
         let valid = [255_u8, 128, 64, 255].repeat(32 * 32);
+        let image = Image::from_rgba(32, 32, &valid).expect("valid RGBA");
         let loaded = ResultIconView::new(
             Some(String::from(r"C:\Program Files\Demo\demo.exe")),
             String::from("▣"),
             LAUNCHER_FONT_FAMILY,
-            Some(valid),
+            Some(image.clone()),
             generation,
         );
-        assert!(loaded.image.is_some());
+        assert!(loaded
+            .image
+            .as_ref()
+            .is_some_and(|i| i.shares_pixels(&image)));
 
         let pending = ResultIconView::new(
             Some(String::from(r"C:\Program Files\Pending\pending.exe")),
@@ -606,6 +613,49 @@ mod tests {
             generation,
         );
         assert!(pending.image.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_settled_batch_only_refreshes_rows_still_showing_a_placeholder() {
+        let generation = windui::prelude::signal(1_u64);
+        let target = format!(r"C:\IconRefresh\{}'s app.exe", std::process::id());
+        crate::shell_icon_cache::seed_cached_icon(&target, vec![23u8; 32 * 32 * 4]);
+
+        let mut pending = ResultIconView::new(
+            Some(target.clone()),
+            String::from("▣"),
+            LAUNCHER_FONT_FAMILY,
+            None,
+            generation,
+        );
+        assert!(
+            pending.refresh_cached_image(),
+            "the placeholder picks up the icon"
+        );
+        assert!(pending.image.is_some());
+        assert!(
+            !pending.refresh_cached_image(),
+            "the same row must not be rebuilt on the next batch"
+        );
+
+        let painted = [255_u8, 128, 64, 255].repeat(32 * 32);
+        let original = Image::from_rgba(32, 32, &painted).expect("valid RGBA");
+        let mut loaded = ResultIconView::new(
+            Some(target),
+            String::from("▣"),
+            LAUNCHER_FONT_FAMILY,
+            Some(original.clone()),
+            generation,
+        );
+        assert!(
+            !loaded.refresh_cached_image(),
+            "an already painted row keeps its decoded image identity"
+        );
+        assert!(loaded
+            .image
+            .as_ref()
+            .is_some_and(|i| i.shares_pixels(&original)));
     }
 
     #[test]

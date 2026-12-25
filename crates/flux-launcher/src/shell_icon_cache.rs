@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -29,41 +29,57 @@ const MAX_ICON_CLASS_TABLE_ENTRIES: usize = 64;
 /// rows split that way paid the shell twice for one picture, which is what the
 /// paint trace recorded as `extracted=1` for two different targets of one extension
 /// inside a single keystroke window.
+/// One interned shell picture. `id` is monotonic, so the UI-side image cache can
+/// key decoded `windui::Image` handles on it without pointer-reuse ambiguity when
+/// an old blob is evicted and a new one is allocated at the same address.
+#[derive(Clone)]
+pub(crate) struct IconBlob {
+    pub(crate) id: u64,
+    pub(crate) pixels: Arc<Vec<u8>>,
+}
+
 struct IconClasses {
-    entries: HashMap<String, Arc<Vec<u8>>>,
-    order: VecDeque<String>,
+    /// Class -> (picture, last-use stamp). Stamps keep hits O(1) and allocation
+    /// free; eviction scans the bounded table only when it is full.
+    entries: HashMap<String, (IconBlob, u64)>,
+    clock: u64,
 }
 
 impl IconClasses {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            clock: 0,
         }
     }
 
-    fn get(&mut self, extension: &str) -> Option<Arc<Vec<u8>>> {
-        let picture = self.entries.get(extension)?.clone();
-        self.touch(extension);
-        Some(picture)
+    fn get(&mut self, extension: &str) -> Option<IconBlob> {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        let entry = self.entries.get_mut(extension)?;
+        entry.1 = stamp;
+        Some(entry.0.clone())
     }
 
-    fn remember(&mut self, extension: &str, picture: Arc<Vec<u8>>) {
-        self.entries.insert(extension.to_owned(), picture);
-        self.touch(extension);
-        while self.entries.len() > MAX_ICON_CLASS_TABLE_ENTRIES {
-            let Some(oldest) = self.order.pop_front() else {
+    fn remember(&mut self, extension: &str, picture: IconBlob) {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some(entry) = self.entries.get_mut(extension) {
+            *entry = (picture, stamp);
+            return;
+        }
+        while self.entries.len() >= MAX_ICON_CLASS_TABLE_ENTRIES {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone())
+            else {
                 break;
             };
             self.entries.remove(&oldest);
         }
-    }
-
-    fn touch(&mut self, extension: &str) {
-        if let Some(position) = self.order.iter().position(|key| key == extension) {
-            self.order.remove(position);
-        }
-        self.order.push_back(extension.to_owned());
+        self.entries.insert(extension.to_owned(), (picture, stamp));
     }
 }
 
@@ -71,9 +87,9 @@ impl IconClasses {
 enum IconPurchase {
     /// The shell was asked. The answer may still be nothing: a failure is never
     /// spread to the other rows of the same class.
-    Paid(Option<Arc<Vec<u8>>>),
+    Paid(Option<IconBlob>),
     /// The class table already held this class's picture.
-    Reused(Arc<Vec<u8>>),
+    Reused(IconBlob),
 }
 
 /// The picture for one row, from the class table when it is there and from the shell
@@ -83,7 +99,7 @@ fn purchase_icon(
     target: &str,
     class: &IconClass,
     classes: &mut IconClasses,
-    extract: &mut impl FnMut(&str) -> Option<Arc<Vec<u8>>>,
+    extract: &mut impl FnMut(&str) -> Option<IconBlob>,
 ) -> IconPurchase {
     if let IconClass::Extension(extension) = class {
         if let Some(picture) = classes.get(extension) {
@@ -92,7 +108,7 @@ fn purchase_icon(
     }
     let picture = extract(target);
     if let (IconClass::Extension(extension), Some(picture)) = (class, picture.as_ref()) {
-        classes.remember(extension, Arc::clone(picture));
+        classes.remember(extension, picture.clone());
     }
     IconPurchase::Paid(picture)
 }
@@ -187,18 +203,33 @@ fn icon_class(target: &str) -> IconClass {
 pub(crate) const MAX_SHELL_ICON_CACHE_ENTRIES: usize = 1024;
 
 #[cfg(windows)]
+struct CacheEntry {
+    icon: Option<IconBlob>,
+    stamp: u64,
+}
+
+/// Weak handle to a live interned blob, paired with its stable id.
+#[cfg(windows)]
+struct WeakBlob {
+    id: u64,
+    pixels: Weak<Vec<u8>>,
+}
+
+#[cfg(windows)]
 struct ShellIconCache {
     /// One entry per target, but targets that resolve to the same picture share a
     /// single blob. The catalog holds hundreds of shortcuts and executables that
     /// resolve to a few hundred distinct icons, so a copy per target paid for the
     /// same pixels again and again.
-    entries: HashMap<String, Option<Arc<Vec<u8>>>>,
-    lru_order: VecDeque<String>,
+    entries: HashMap<String, CacheEntry>,
     /// Content hash to the live blobs carrying it, weakly held: `entries` owns the
     /// blobs, so evicting the last target pointing at one frees it and the weak
     /// handle here is simply left dead. Several blobs can share a hash, so the
-    /// caller still compares the bytes before reusing one.
-    blobs: HashMap<u64, Vec<Weak<Vec<u8>>>>,
+    /// caller still compares the bytes before reusing one. Each live handle also
+    /// carries the blob's monotonic id.
+    blobs: HashMap<u64, Vec<WeakBlob>>,
+    next_blob_id: u64,
+    clock: u64,
 }
 
 /// FNV-1a, only ever used to pick candidates that are then compared byte for byte.
@@ -216,19 +247,23 @@ impl ShellIconCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            lru_order: VecDeque::new(),
             blobs: HashMap::new(),
+            next_blob_id: 1,
+            clock: 0,
         }
     }
 
     /// Returns the blob already held for these bytes, or stores them as a new one.
-    fn intern(&mut self, bytes: Vec<u8>) -> Arc<Vec<u8>> {
+    fn intern(&mut self, bytes: Vec<u8>) -> IconBlob {
         let hash = icon_content_hash(&bytes);
         let reused = self.blobs.get(&hash).and_then(|candidates| {
-            candidates
-                .iter()
-                .filter_map(Weak::upgrade)
-                .find(|blob| blob.as_slice() == bytes.as_slice())
+            candidates.iter().find_map(|candidate| {
+                let pixels = candidate.pixels.upgrade()?;
+                (pixels.as_slice() == bytes.as_slice()).then_some(IconBlob {
+                    id: candidate.id,
+                    pixels,
+                })
+            })
         });
         if let Some(blob) = reused {
             return blob;
@@ -236,66 +271,69 @@ impl ShellIconCache {
         // A miss is rare once the catalog is warm, so dropping the handles whose
         // blob has already been evicted costs less than the memory they pin.
         self.blobs.retain(|_, candidates| {
-            candidates.retain(|blob| blob.strong_count() > 0);
+            candidates.retain(|candidate| candidate.pixels.strong_count() > 0);
             !candidates.is_empty()
         });
-        let blob = Arc::new(bytes);
-        self.blobs
-            .entry(hash)
-            .or_default()
-            .push(Arc::downgrade(&blob));
-        blob
+        let id = self.next_blob_id;
+        self.next_blob_id = self.next_blob_id.wrapping_add(1);
+        let pixels = Arc::new(bytes);
+        self.blobs.entry(hash).or_default().push(WeakBlob {
+            id,
+            pixels: Arc::downgrade(&pixels),
+        });
+        IconBlob { id, pixels }
     }
 
+    #[cfg(test)]
     fn get(&mut self, target: &str) -> Option<Option<Vec<u8>>> {
-        let icon = self.entries.get(target).cloned()?;
-        self.touch(target);
-        Some(icon.map(|blob| (*blob).clone()))
+        self.get_shared(target)
+            .map(|icon| icon.map(|blob| (*blob.pixels).clone()))
     }
 
     /// The blob held for a target, without copying the pixels out of it.
-    fn get_shared(&mut self, target: &str) -> Option<Option<Arc<Vec<u8>>>> {
-        let icon = self.entries.get(target).cloned()?;
-        self.touch(target);
-        Some(icon)
+    fn get_shared(&mut self, target: &str) -> Option<Option<IconBlob>> {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        let entry = self.entries.get_mut(target)?;
+        entry.stamp = stamp;
+        Some(entry.icon.clone())
     }
 
     /// Stores the bytes a target resolved to and hands back the blob they were
     /// interned into, so a caller that needs the shared handle gets the pixels the
     /// entry holds rather than a second copy of them.
-    fn insert(&mut self, target: String, icon: Option<Vec<u8>>) -> Option<Arc<Vec<u8>>> {
+    fn insert(&mut self, target: String, icon: Option<Vec<u8>>) -> Option<IconBlob> {
         // Only a found icon is shared. "This target has no icon" is a fact about
         // that one target, so a negative result stays its own entry and keeps
         // reading back as cached.
         let icon = icon.map(|bytes| self.intern(bytes));
-        self.insert_shared(target, icon.as_ref().map(Arc::clone));
+        self.insert_shared(target, icon.clone());
         icon
     }
 
     /// The same entry for a picture that is already interned, which is how a class
     /// the table already paid for reaches a target under its own name: the same
     /// blob, copied nothing.
-    fn insert_shared(&mut self, target: String, icon: Option<Arc<Vec<u8>>>) {
-        if self.entries.contains_key(&target) {
-            self.entries.insert(target.clone(), icon);
-            self.touch(&target);
+    fn insert_shared(&mut self, target: String, icon: Option<IconBlob>) {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some(entry) = self.entries.get_mut(&target) {
+            entry.icon = icon;
+            entry.stamp = stamp;
             return;
         }
         while self.entries.len() >= MAX_SHELL_ICON_CACHE_ENTRIES {
-            let Some(oldest) = self.lru_order.pop_front() else {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.stamp)
+                .map(|(key, _)| key.clone())
+            else {
                 break;
             };
             self.entries.remove(&oldest);
         }
-        self.lru_order.push_back(target.clone());
-        self.entries.insert(target, icon);
-    }
-
-    fn touch(&mut self, target: &str) {
-        if let Some(position) = self.lru_order.iter().position(|key| key == target) {
-            self.lru_order.remove(position);
-        }
-        self.lru_order.push_back(target.to_owned());
+        self.entries.insert(target, CacheEntry { icon, stamp });
     }
 }
 
@@ -314,8 +352,13 @@ enum IconJob {
 }
 
 pub(crate) struct ShellIconWorker {
-    /// Row targets the icon thread still owes.
-    pending: Arc<Mutex<HashSet<String>>>,
+    /// Row targets the icon thread still owes, with the result-list epoch that
+    /// asked for them. Requests from a replaced page are dropped before paying
+    /// the shell so typing a word does not extract icons for every prefix page.
+    pending: Arc<Mutex<HashMap<String, u64>>>,
+    /// Incremented on every result-list replacement. A pending row job whose
+    /// epoch is older belongs to rows that are no longer on screen.
+    latest_epoch: Arc<AtomicU64>,
     /// Row requests a visible row is waiting for. The result list waits for this to
     /// reach zero so a page of icons arrives in one repaint instead of one
     /// full-window repaint per completed icon.
@@ -350,19 +393,21 @@ fn initialize_shell_icon_worker_com() -> bool {
 /// as the interned blob, so a row served from the class table stores the same
 /// pixels the shell returned rather than a copy of them.
 #[cfg(windows)]
-fn extract_icon(target: &str) -> Option<Arc<Vec<u8>>> {
+fn extract_icon(target: &str) -> Option<IconBlob> {
     shell_icon_shared(target)
 }
 
 #[cfg(not(windows))]
-fn extract_icon(_target: &str) -> Option<Arc<Vec<u8>>> {
+fn extract_icon(_target: &str) -> Option<IconBlob> {
     None
 }
 
 impl ShellIconWorker {
     fn spawn() -> Self {
-        let pending = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let pending = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
         let pending_for_worker = Arc::clone(&pending);
+        let latest_epoch = Arc::new(AtomicU64::new(0));
+        let latest_epoch_for_worker = Arc::clone(&latest_epoch);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let in_flight_for_worker = Arc::clone(&in_flight);
         let warm_outstanding = Arc::new(AtomicUsize::new(0));
@@ -384,6 +429,7 @@ impl ShellIconWorker {
                             serve_row_job(
                                 &target,
                                 &pending_for_worker,
+                                &latest_epoch_for_worker,
                                 &in_flight_for_worker,
                                 &mut classes,
                                 &mut |target| extract_icon(target),
@@ -413,6 +459,7 @@ impl ShellIconWorker {
             .expect("failed to create shell icon worker thread");
         Self {
             pending,
+            latest_epoch,
             in_flight,
             warm_outstanding,
             last_row_request,
@@ -420,31 +467,39 @@ impl ShellIconWorker {
         }
     }
 
+    /// Closes the epoch of the result page being replaced. Row jobs queued by an
+    /// older page are dropped on the icon thread instead of consuming shell round
+    /// trips after their rows are already gone.
+    pub(crate) fn begin_result_list(&self) {
+        self.latest_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Queues a target a visible row is waiting for.
     fn request(&self, target: String) {
         self.last_row_request
             .store(icon_clock_ms(), Ordering::Release);
-        let fresh = self
-            .pending
-            .lock()
-            .map(|mut pending| pending.insert(target.clone()))
-            .unwrap_or(false);
-        if !fresh {
-            return;
-        }
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-        if self.wake.try_send(IconJob::Row(target.clone())).is_err() {
-            // The row asks again on its next build. Give the slot back only while we
-            // still own it: a sibling of the same icon class can settle this target
-            // between the increment and the failed send, and subtracting twice would
-            // wrap the counter and stall the drain gate for the rest of the session.
-            let owned = self
-                .pending
-                .lock()
-                .map(|mut pending| pending.remove(&target))
-                .unwrap_or(false);
-            if owned {
-                release_icon_slot(&self.in_flight);
+        let epoch = self.latest_epoch.load(Ordering::Acquire);
+        // The pending entry, the drain-gate slot and the non-blocking send all
+        // move under one lock. A sibling sweep cannot settle an entry before its
+        // slot exists, and a full channel cannot leave an entry in `pending`
+        // with no queued job to release it (which would wedge both the row and
+        // the gate forever).
+        if let Ok(mut pending) = self.pending.lock() {
+            match pending.get_mut(&target) {
+                Some(stored) => {
+                    // Upgrade an older request without a second job: its queued
+                    // job will read the newer epoch when it is served.
+                    *stored = (*stored).max(epoch);
+                }
+                None => {
+                    pending.insert(target.clone(), epoch);
+                    self.in_flight.fetch_add(1, Ordering::AcqRel);
+                    if self.wake.try_send(IconJob::Row(target.clone())).is_err() {
+                        // No job was queued; the row asks again on its next build.
+                        pending.remove(&target);
+                        release_icon_slot(&self.in_flight);
+                    }
+                }
             }
         }
     }
@@ -509,12 +564,22 @@ fn release_icon_slot(in_flight: &AtomicUsize) {
     }
 }
 
-/// Takes a row job out of the queue, false when a sibling already settled it.
-fn take_pending(pending: &Mutex<HashSet<String>>, target: &str) -> bool {
+/// Takes a row job out of the queue, returning its result-list epoch. `None`
+/// means a sibling already settled the target.
+fn take_pending(pending: &Mutex<HashMap<String, u64>>, target: &str) -> Option<u64> {
     pending
         .lock()
-        .map(|mut pending| pending.remove(target))
-        .unwrap_or(false)
+        .ok()
+        .and_then(|mut pending| pending.remove(target))
+}
+
+/// Drops a row request whose page has already been replaced, giving its drain-gate
+/// slot back without paying the shell for an icon nobody is looking at.
+fn drop_stale_target(in_flight: &AtomicUsize, target: &str) {
+    release_icon_slot(in_flight);
+    if crate::paint_trace::enabled() {
+        crate::paint_trace::note("icon-dropped", &format!("target={target}"));
+    }
 }
 
 /// One queued row: its own icon, the siblings that come free with it, and both
@@ -522,14 +587,20 @@ fn take_pending(pending: &Mutex<HashSet<String>>, target: &str) -> bool {
 /// the class table, the sibling sweep and the trace stay one code path.
 fn serve_row_job(
     target: &str,
-    pending: &Mutex<HashSet<String>>,
+    pending: &Mutex<HashMap<String, u64>>,
+    latest_epoch: &AtomicU64,
     in_flight: &AtomicUsize,
     classes: &mut IconClasses,
-    extract: &mut impl FnMut(&str) -> Option<Arc<Vec<u8>>>,
+    extract: &mut impl FnMut(&str) -> Option<IconBlob>,
 ) {
     // The target may already have been served by a sibling of the same extension
     // while it waited in the queue.
-    if !take_pending(pending, target) {
+    let Some(epoch) = take_pending(pending, target) else {
+        return;
+    };
+    let current_epoch = latest_epoch.load(Ordering::Acquire);
+    if epoch < current_epoch {
+        drop_stale_target(in_flight, target);
         return;
     }
     let class = icon_class(target);
@@ -548,9 +619,15 @@ fn serve_row_job(
     // A failure is never spread: one unreadable file would otherwise blank every
     // row of its extension.
     let Some(picture) = picture else { return };
-    for sibling in take_pending_siblings(pending, &class) {
-        cache_shared(&sibling, &picture);
-        settle_icon(in_flight, &sibling, true, false);
+    for (sibling, sibling_epoch) in take_pending_siblings(pending, &class) {
+        // Check after extraction and after sibling classification: a result-list
+        // replacement anywhere in that window invalidates the sibling too.
+        if sibling_epoch < latest_epoch.load(Ordering::Acquire) {
+            drop_stale_target(in_flight, &sibling);
+        } else {
+            cache_shared(&sibling, &picture);
+            settle_icon(in_flight, &sibling, true, false);
+        }
     }
 }
 
@@ -562,7 +639,10 @@ fn serve_row_job(
 /// milliseconds; spending that with the queue locked blocks every other row request,
 /// and it is paid per queued entry, so a page of sixteen rows pays it sixteen times.
 /// The classification is the same either way - only *when* the stat happens moves.
-fn take_pending_siblings(pending: &Mutex<HashSet<String>>, class: &IconClass) -> Vec<String> {
+fn take_pending_siblings(
+    pending: &Mutex<HashMap<String, u64>>,
+    class: &IconClass,
+) -> Vec<(String, u64)> {
     let IconClass::Extension(extension) = class else {
         return Vec::new();
     };
@@ -570,31 +650,45 @@ fn take_pending_siblings(pending: &Mutex<HashSet<String>>, class: &IconClass) ->
     let Ok(queue) = pending.lock() else {
         return Vec::new();
     };
-    let queued: Vec<String> = queue.iter().cloned().collect();
+    let queued: Vec<(String, u64)> = queue
+        .iter()
+        .map(|(key, epoch)| (key.clone(), *epoch))
+        .collect();
     drop(queue);
-    let mut siblings: Vec<String> = queued
+    let siblings: Vec<(String, u64)> = queued
         .into_iter()
-        .filter(|candidate| {
+        .filter(|(candidate, _)| {
             matches!(icon_class(candidate), IconClass::Extension(other) if other == extension)
         })
         .collect();
     if siblings.is_empty() {
         return siblings;
     }
-    match pending.lock() {
-        Ok(mut pending) => {
-            // A sibling another thread settled in between is simply not ours to hand
-            // out; it keeps its slot and asks again on its next build.
-            siblings.retain(|sibling| pending.remove(sibling));
+    let mut claimed = Vec::with_capacity(siblings.len());
+    if let Ok(mut pending) = pending.lock() {
+        // A sibling another thread settled in between is simply not ours to hand
+        // out; it keeps its slot and asks again on its next build. Use the epoch
+        // actually stored at removal time, not the snapshot, so an upgrade
+        // during classification is never mistaken for a stale request.
+        for (sibling, _) in siblings {
+            if let Some(epoch) = pending.remove(&sibling) {
+                claimed.push((sibling, epoch));
+            }
         }
-        Err(_) => siblings.clear(),
     }
-    siblings
+    claimed
 }
 
 /// Reports a ready icon. Only a target a row waits on moves the drain gate or the
 /// completion generation: a warm icon is simply there when the next row is built.
 fn settle_icon(in_flight: &AtomicUsize, target: &str, awaited: bool, extracted: bool) {
+    if !crate::paint_trace::enabled() {
+        if awaited {
+            release_icon_slot(in_flight);
+            SHELL_ICON_COMPLETION_GENERATION.fetch_add(1, Ordering::Release);
+        }
+        return;
+    }
     let generation = if awaited {
         release_icon_slot(in_flight);
         SHELL_ICON_COMPLETION_GENERATION.fetch_add(1, Ordering::Release) + 1
@@ -612,7 +706,7 @@ fn settle_icon(in_flight: &AtomicUsize, target: &str, awaited: bool, extracted: 
 
 #[cfg(windows)]
 fn icon_is_cached(target: &str) -> bool {
-    shell_icon_cache_lookup(target).is_some()
+    matches!(lookup_shell_icon(target), ShellIconLookup::Ready { .. })
 }
 
 #[cfg(not(windows))]
@@ -624,15 +718,15 @@ fn icon_is_cached(_target: &str) -> bool {
 /// interned - the shell returned them, or a sibling's extraction did - so the
 /// entry points at the same blob instead of a copy of it.
 #[cfg(windows)]
-fn cache_shared(target: &str, picture: &Arc<Vec<u8>>) {
+fn cache_shared(target: &str, picture: &IconBlob) {
     let cache = SHELL_ICON_CACHE.get_or_init(|| Mutex::new(ShellIconCache::new()));
     if let Ok(mut cache) = cache.lock() {
-        cache.insert_shared(target.to_owned(), Some(Arc::clone(picture)));
+        cache.insert_shared(target.to_owned(), Some(picture.clone()));
     }
 }
 
 #[cfg(not(windows))]
-fn cache_shared(_target: &str, _picture: &Arc<Vec<u8>>) {}
+fn cache_shared(_target: &str, _picture: &IconBlob) {}
 static SHELL_ICON_WORKER: OnceLock<ShellIconWorker> = OnceLock::new();
 pub(crate) fn shell_icon_worker() -> &'static ShellIconWorker {
     SHELL_ICON_WORKER.get_or_init(ShellIconWorker::spawn)
@@ -649,24 +743,57 @@ pub(crate) fn warm_shell_icons(targets: Vec<String>) {
     shell_icon_worker().warm(targets);
 }
 
-#[cfg(windows)]
-pub(crate) fn shell_icon_cache_lookup(target: &str) -> Option<Option<Vec<u8>>> {
-    let cache = SHELL_ICON_CACHE.get_or_init(|| Mutex::new(ShellIconCache::new()));
-    cache.lock().ok().and_then(|mut cache| cache.get(target))
+/// What the row build knows about one target, without copying 4 KB of pixels
+/// across the cache lock.
+pub(crate) enum ShellIconLookup {
+    /// Cached picture, with the stable id the UI-side image decode is keyed on.
+    Ready { blob_id: u64, pixels: Arc<Vec<u8>> },
+    /// Either a cached negative result (nothing to ask for) or a target whose
+    /// extraction has not been requested yet.
+    NotReady { request_needed: bool },
 }
 
 #[cfg(windows)]
-pub(crate) fn request_shell_icon(target: &str) -> Option<Vec<u8>> {
-    if let Some(icon) = shell_icon_cache_lookup(target) {
-        return icon;
+pub(crate) fn lookup_shell_icon(target: &str) -> ShellIconLookup {
+    let cache = SHELL_ICON_CACHE.get_or_init(|| Mutex::new(ShellIconCache::new()));
+    match cache
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.get_shared(target))
+    {
+        Some(Some(blob)) => ShellIconLookup::Ready {
+            blob_id: blob.id,
+            pixels: blob.pixels,
+        },
+        Some(None) => ShellIconLookup::NotReady {
+            request_needed: false,
+        },
+        None => ShellIconLookup::NotReady {
+            request_needed: true,
+        },
     }
-    shell_icon_worker().request(target.to_owned());
-    None
 }
 
 #[cfg(not(windows))]
-pub(crate) fn request_shell_icon(_target: &str) -> Option<Vec<u8>> {
-    None
+pub(crate) fn lookup_shell_icon(_target: &str) -> ShellIconLookup {
+    ShellIconLookup::NotReady {
+        request_needed: false,
+    }
+}
+
+/// Asks the icon worker for a target whose picture is not cached yet. Only the
+/// row path calls this; the icon-refresh path never queues new work.
+pub(crate) fn request_shell_icon_for_row(target: &str) {
+    shell_icon_worker().request(target.to_owned());
+}
+
+#[cfg(test)]
+pub(crate) fn seed_cached_icon(target: &str, pixels: Vec<u8>) -> u64 {
+    let cache = SHELL_ICON_CACHE.get_or_init(|| Mutex::new(ShellIconCache::new()));
+    let mut cache = cache.lock().expect("the cache lock is never poisoned");
+    let blob = cache.intern(pixels);
+    cache.insert_shared(target.to_owned(), Some(blob.clone()));
+    blob.id
 }
 
 pub(crate) fn trace_result_icon_probe(
@@ -722,7 +849,7 @@ pub(crate) fn shortcut_icon_smoke(target: &str) -> bool {
 
 #[cfg(windows)]
 pub(crate) fn shell_icon_rgba(target: &str) -> Option<Vec<u8>> {
-    shell_icon_shared(target).map(|blob| (*blob).clone())
+    shell_icon_shared(target).map(|blob| (*blob.pixels).clone())
 }
 
 #[cfg(not(windows))]
@@ -734,7 +861,7 @@ pub(crate) fn shell_icon_rgba(_target: &str) -> Option<Vec<u8>> {
 /// picture shares. The row path takes it as it is, so a row served from the class
 /// table stores the pixels the shell returned rather than a second copy of them.
 #[cfg(windows)]
-pub(crate) fn shell_icon_shared(target: &str) -> Option<Arc<Vec<u8>>> {
+pub(crate) fn shell_icon_shared(target: &str) -> Option<IconBlob> {
     let cache = SHELL_ICON_CACHE.get_or_init(|| Mutex::new(ShellIconCache::new()));
     if let Ok(mut cache) = cache.lock() {
         if let Some(icon) = cache.get_shared(target) {
@@ -758,7 +885,11 @@ pub(crate) fn shell_icon_shared(target: &str) -> Option<Arc<Vec<u8>>> {
     // A poisoned lock costs the sharing, not the picture: the row still gets an
     // icon, and the next extraction interns its own copy of the same bytes.
     let Ok(mut cache) = cache.lock() else {
-        return icon.map(Arc::new);
+        static FALLBACK_ID: AtomicU64 = AtomicU64::new(u64::MAX / 2);
+        return icon.map(|pixels| IconBlob {
+            id: FALLBACK_ID.fetch_add(1, Ordering::Relaxed),
+            pixels: Arc::new(pixels),
+        });
     };
     cache.insert(target.to_owned(), icon)
 }
@@ -766,6 +897,12 @@ pub(crate) fn shell_icon_shared(target: &str) -> Option<Arc<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(test)]
+    fn cached_pixels(target: &str) -> Option<Option<Vec<u8>>> {
+        let cache = SHELL_ICON_CACHE.get_or_init(|| Mutex::new(ShellIconCache::new()));
+        cache.lock().ok().and_then(|mut cache| cache.get(target))
+    }
 
     #[test]
     fn bounded_shell_icon_cache_evicts_oldest_entries() {
@@ -796,10 +933,15 @@ mod tests {
     #[test]
     fn shell_icon_cache_retains_negative_results_without_unbounded_growth() {
         let mut cache = ShellIconCache::new();
-        cache.insert(String::from("missing-target"), None);
+        for index in 0..=MAX_SHELL_ICON_CACHE_ENTRIES {
+            cache.insert(format!("missing-target-{index}"), None);
+        }
+        assert_eq!(cache.entries.len(), MAX_SHELL_ICON_CACHE_ENTRIES);
+        assert!(cache.get("missing-target-0").is_none());
         assert!(cache
-            .get("missing-target")
+            .get(&format!("missing-target-{MAX_SHELL_ICON_CACHE_ENTRIES}"))
             .is_some_and(|icon| icon.is_none()));
+        assert!(cache.blobs.is_empty());
     }
 
     #[test]
@@ -813,7 +955,7 @@ mod tests {
         let live: Vec<Arc<Vec<u8>>> = cache
             .entries
             .values()
-            .filter_map(|icon| icon.as_ref().map(Arc::clone))
+            .filter_map(|entry| entry.icon.as_ref().map(|blob| Arc::clone(&blob.pixels)))
             .collect();
         assert_eq!(live.len(), 3, "every target still has its icon");
         assert!(
@@ -821,6 +963,13 @@ mod tests {
             "three targets, one picture, must not hold three copies"
         );
         assert_eq!(cache.blobs.values().map(Vec::len).sum::<usize>(), 1);
+
+        let ids: Vec<u64> = cache
+            .entries
+            .values()
+            .filter_map(|entry| entry.icon.as_ref().map(|blob| blob.id))
+            .collect();
+        assert_eq!(ids, vec![ids[0]; 3], "one interned blob has one id");
     }
 
     #[test]
@@ -832,7 +981,7 @@ mod tests {
         let live: Vec<Arc<Vec<u8>>> = cache
             .entries
             .values()
-            .filter_map(|icon| icon.as_ref().map(Arc::clone))
+            .filter_map(|entry| entry.icon.as_ref().map(|blob| Arc::clone(&blob.pixels)))
             .collect();
         assert_eq!(live.len(), 2);
         assert!(!Arc::ptr_eq(&live[0], &live[1]));
@@ -871,7 +1020,7 @@ mod tests {
     }
 
     #[test]
-    fn icon_generation_changes_only_after_completion() {
+    fn icon_completion_generation_detects_any_advance() {
         assert!(!icon_completion_generation_changed(4, 4));
         assert!(icon_completion_generation_changed(4, 5));
         assert!(icon_completion_generation_changed(u64::MAX, 0));
@@ -960,14 +1109,16 @@ mod tests {
                 path.to_string_lossy().into_owned()
             })
             .collect();
-        let pending = Mutex::new(HashSet::from_iter(paths[1..].iter().cloned()));
+        let pending = Mutex::new(HashMap::from_iter(
+            paths[1..].iter().map(|path| (path.clone(), 0_u64)),
+        ));
 
         let siblings = take_pending_siblings(&pending, &icon_class(&paths[0]));
 
-        assert_eq!(siblings, vec![paths[1].clone()]);
+        assert_eq!(siblings, vec![(paths[1].clone(), 0)]);
         let left = pending.lock().expect("the queue lock is never poisoned");
         assert_eq!(left.len(), 2, "only the sibling left the queue");
-        assert!(!left.contains(&paths[1]));
+        assert!(!left.contains_key(&paths[1]));
         drop(left);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -991,19 +1142,33 @@ mod tests {
             .collect();
 
         let in_flight = AtomicUsize::new(0);
+        let latest_epoch = AtomicU64::new(0);
         let mut classes = IconClasses::new();
         let mut extractions = 0usize;
+        let mut blob_id = 1_u64;
         let mut extract = |_target: &str| {
             extractions += 1;
-            Some(Arc::new(vec![5u8; 32 * 32 * 4]))
+            let blob = IconBlob {
+                id: blob_id,
+                pixels: Arc::new(vec![5u8; 32 * 32 * 4]),
+            };
+            blob_id += 1;
+            Some(blob)
         };
         for path in &paths {
             // One publish: the row asks, the icon thread serves it, and the next
             // keystroke's page replaces the queue before this row's extraction is
             // even finished, so the sibling sweep has nothing left to serve.
-            let pending = Mutex::new(HashSet::from_iter([path.clone()]));
+            let pending = Mutex::new(HashMap::from_iter([(path.clone(), 0_u64)]));
             in_flight.store(1, Ordering::Release);
-            serve_row_job(path, &pending, &in_flight, &mut classes, &mut extract);
+            serve_row_job(
+                path,
+                &pending,
+                &latest_epoch,
+                &in_flight,
+                &mut classes,
+                &mut extract,
+            );
             assert_eq!(
                 in_flight.load(Ordering::Acquire),
                 0,
@@ -1020,7 +1185,7 @@ mod tests {
         // an icon it already has.
         for path in &paths[1..] {
             assert!(
-                shell_icon_cache_lookup(path).is_some_and(|icon| icon.is_some()),
+                cached_pixels(path).is_some_and(|icon| icon.is_some()),
                 "{path}: a row served from the class table must be cached by name"
             );
         }
@@ -1044,15 +1209,28 @@ mod tests {
             .collect();
 
         let in_flight = AtomicUsize::new(0);
-        let pending = Mutex::new(HashSet::from_iter(paths.iter().cloned()));
+        let latest_epoch = AtomicU64::new(0);
+        let pending = Mutex::new(HashMap::from_iter(
+            paths.iter().map(|path| (path.clone(), 0_u64)),
+        ));
         in_flight.store(paths.len(), Ordering::Release);
         let mut classes = IconClasses::new();
         let mut extractions = 0usize;
         let mut extract = |_target: &str| {
             extractions += 1;
-            Some(Arc::new(vec![6u8; 32 * 32 * 4]))
+            Some(IconBlob {
+                id: 1,
+                pixels: Arc::new(vec![6u8; 32 * 32 * 4]),
+            })
         };
-        serve_row_job(&paths[0], &pending, &in_flight, &mut classes, &mut extract);
+        serve_row_job(
+            &paths[0],
+            &pending,
+            &latest_epoch,
+            &in_flight,
+            &mut classes,
+            &mut extract,
+        );
         assert_eq!(
             in_flight.load(Ordering::Acquire),
             0,
@@ -1060,7 +1238,7 @@ mod tests {
         );
         for path in &paths[1..] {
             assert!(
-                shell_icon_cache_lookup(path).is_some_and(|icon| icon.is_some()),
+                cached_pixels(path).is_some_and(|icon| icon.is_some()),
                 "{path}: every queued row of the class must be served"
             );
         }
@@ -1087,16 +1265,30 @@ mod tests {
             .collect();
 
         let in_flight = AtomicUsize::new(0);
+        let latest_epoch = AtomicU64::new(0);
         let mut classes = IconClasses::new();
         let mut extractions = 0usize;
+        let mut blob_id = 1_u64;
         let mut extract = |target: &str| {
             extractions += 1;
-            Some(Arc::new(vec![target.len() as u8; 32 * 32 * 4]))
+            let blob = IconBlob {
+                id: blob_id,
+                pixels: Arc::new(vec![target.len() as u8; 32 * 32 * 4]),
+            };
+            blob_id += 1;
+            Some(blob)
         };
         for path in &paths {
-            let pending = Mutex::new(HashSet::from_iter([path.clone()]));
+            let pending = Mutex::new(HashMap::from_iter([(path.clone(), 0_u64)]));
             in_flight.store(1, Ordering::Release);
-            serve_row_job(path, &pending, &in_flight, &mut classes, &mut extract);
+            serve_row_job(
+                path,
+                &pending,
+                &latest_epoch,
+                &in_flight,
+                &mut classes,
+                &mut extract,
+            );
         }
 
         assert_eq!(
@@ -1104,6 +1296,182 @@ mod tests {
             "only the second .pyi row is free: one extraction per distinct class, \
              and an .exe owns its picture"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_row_jobs_are_dropped_without_extracting_or_stalling_the_gate() {
+        let target = String::from("C:\\Stale\\page.exe");
+        let pending = Mutex::new(HashMap::from_iter([(target.clone(), 1_u64)]));
+        let latest_epoch = AtomicU64::new(2);
+        let in_flight = AtomicUsize::new(1);
+        let mut classes = IconClasses::new();
+        let mut extractions = 0usize;
+        let mut extract = |_target: &str| {
+            extractions += 1;
+            Some(IconBlob {
+                id: 1,
+                pixels: Arc::new(vec![3u8; 32 * 32 * 4]),
+            })
+        };
+
+        serve_row_job(
+            &target,
+            &pending,
+            &latest_epoch,
+            &in_flight,
+            &mut classes,
+            &mut extract,
+        );
+
+        assert_eq!(extractions, 0, "an replaced page must not pay the shell");
+        assert_eq!(
+            in_flight.load(Ordering::Acquire),
+            0,
+            "the dropped job still releases its drain-gate slot"
+        );
+        assert!(pending
+            .lock()
+            .expect("the queue lock is never poisoned")
+            .is_empty());
+    }
+
+    #[test]
+    fn a_pending_target_upgraded_to_the_current_epoch_is_still_extracted() {
+        let target = String::from("C:\\Current\\page.exe");
+        let pending = Mutex::new(HashMap::from_iter([(target.clone(), 1_u64)]));
+        let latest_epoch = AtomicU64::new(2);
+        let in_flight = AtomicUsize::new(1);
+        let mut classes = IconClasses::new();
+        let mut extractions = 0usize;
+        let mut extract = |_target: &str| {
+            extractions += 1;
+            Some(IconBlob {
+                id: 9,
+                pixels: Arc::new(vec![4u8; 32 * 32 * 4]),
+            })
+        };
+        // The newer page re-requested the same target before its queued job ran.
+        pending
+            .lock()
+            .expect("the queue lock is never poisoned")
+            .insert(target.clone(), 2);
+
+        serve_row_job(
+            &target,
+            &pending,
+            &latest_epoch,
+            &in_flight,
+            &mut classes,
+            &mut extract,
+        );
+
+        assert_eq!(extractions, 1, "the current page keeps its icon");
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_full_icon_channel_never_leaves_an_unbacked_pending_request() {
+        let (wake, receiver) = mpsc::sync_channel::<IconJob>(64);
+        let worker = ShellIconWorker {
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            latest_epoch: Arc::new(AtomicU64::new(0)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            warm_outstanding: Arc::new(AtomicUsize::new(0)),
+            last_row_request: Arc::new(AtomicU64::new(0)),
+            wake,
+        };
+        for index in 0..64 {
+            worker
+                .wake
+                .try_send(IconJob::Row(format!("filler-{index}")))
+                .expect("the bounded channel has room");
+        }
+        worker.request(String::from("C:\\Full\\victim.exe"));
+        assert!(
+            worker
+                .pending
+                .lock()
+                .expect("the queue lock is never poisoned")
+                .is_empty(),
+            "a failed send must not leave a target with no queued job"
+        );
+        assert_eq!(worker.in_flight.load(Ordering::Acquire), 0);
+
+        let _ = receiver.recv().expect("a queued filler job is available");
+        worker.begin_result_list();
+        worker.request(String::from("C:\\Full\\victim.exe"));
+        assert_eq!(
+            worker
+                .pending
+                .lock()
+                .expect("the queue lock is never poisoned")
+                .get("C:\\Full\\victim.exe"),
+            Some(&1),
+            "a later page can request the target again"
+        );
+        assert_eq!(worker.in_flight.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn a_sibling_upgraded_during_extraction_keeps_its_icon() {
+        let root = std::env::temp_dir().join(format!("flux-icon-upgrade-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("the temporary folder is created");
+        let primary = root.join("first.mp4");
+        let sibling = root.join("second.mp4");
+        std::fs::write(&primary, b"").expect("the temporary file is created");
+        std::fs::write(&sibling, b"").expect("the temporary file is created");
+        let primary = primary.to_string_lossy().into_owned();
+        let sibling_key = sibling.to_string_lossy().into_owned();
+
+        let pending = Mutex::new(HashMap::from_iter([
+            (primary.clone(), 1_u64),
+            (sibling_key.clone(), 1_u64),
+        ]));
+        let latest_epoch = AtomicU64::new(1);
+        let in_flight = AtomicUsize::new(2);
+        let mut classes = IconClasses::new();
+        let mut extractions = 0usize;
+        let mut extract = |_target: &str| {
+            extractions += 1;
+            // A result-list replacement and a re-request for the sibling happen
+            // while the shell is busy extracting the primary target.
+            latest_epoch.store(2, Ordering::Release);
+            if let Ok(mut queue) = pending.lock() {
+                if let Some(epoch) = queue.get_mut(&sibling_key) {
+                    *epoch = 2;
+                }
+            }
+            Some(IconBlob {
+                id: 5,
+                pixels: Arc::new(vec![6u8; 32 * 32 * 4]),
+            })
+        };
+
+        serve_row_job(
+            &primary,
+            &pending,
+            &latest_epoch,
+            &in_flight,
+            &mut classes,
+            &mut extract,
+        );
+
+        assert_eq!(extractions, 1);
+        assert_eq!(
+            in_flight.load(Ordering::Acquire),
+            0,
+            "both the primary and the upgraded sibling settle their slots"
+        );
+        assert!(pending
+            .lock()
+            .expect("the queue lock is never poisoned")
+            .is_empty());
+        #[cfg(windows)]
+        assert!(matches!(
+            lookup_shell_icon(&sibling_key),
+            ShellIconLookup::Ready { .. }
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

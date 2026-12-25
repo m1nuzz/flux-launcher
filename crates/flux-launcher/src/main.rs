@@ -21,6 +21,7 @@ mod fullscreen;
 mod history_priorities;
 mod host_protocol;
 mod hotkeys;
+mod icon_images;
 mod input_keys;
 mod interval_tick;
 mod key_handlers;

@@ -374,6 +374,13 @@ impl Image {
         self.h
     }
 
+    /// Whether both handles point at the same decoded pixels. Clones of one image
+    /// share the pixel buffer and the renderer's bitmap cache identity; two
+    /// separately constructed images never do, even with identical bytes.
+    pub fn shares_pixels(&self, other: &Image) -> bool {
+        Rc::ptr_eq(&self.pixmap, &other.pixmap)
+    }
+
     /// 后端 Pixmap 引用（供渲染层 blit）。
     pub(crate) fn pixmap(&self) -> &Pixmap {
         &self.pixmap
@@ -401,6 +408,18 @@ mod tests {
         drop(first);
         let second = Image::from_rgba(1, 1, &[0, 255, 0, 255]).unwrap();
         assert_ne!(first_id, second.cache_id());
+    }
+
+    #[test]
+    fn clones_share_pixels_while_separate_constructions_do_not() {
+        let original = Image::from_rgba(2, 2, &[10u8; 16]).unwrap();
+        let clone = original.clone();
+        let rebuilt = Image::from_rgba(2, 2, &[10u8; 16]).unwrap();
+        assert!(original.shares_pixels(&clone));
+        assert!(
+            !original.shares_pixels(&rebuilt),
+            "two conversions of the same bytes are two bitmap cache entries"
+        );
     }
 
     fn red_png(w: u32, h: u32) -> Vec<u8> {
