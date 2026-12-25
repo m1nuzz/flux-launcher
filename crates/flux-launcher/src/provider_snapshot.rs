@@ -15,7 +15,9 @@ use super::path_cache::PathCache;
 use super::provider_merge::{
     merge_application_duplicates, preserve_everything_file_order, trace_query_probe,
 };
-use super::ui_constants::{MAX_VISIBLE_RESULTS, PATH_PROBE_PUBLISH_GATE_MS};
+use super::ui_constants::{
+    MAX_VISIBLE_RESULTS, PATH_PROBE_PUBLISH_GATE_MS, PLUGIN_PUBLISH_GATE_MS,
+};
 
 /// Keep the previous result list visible while asynchronous providers compute a
 /// new non-empty query. Immediate publication is safe for the home page (empty
@@ -65,6 +67,13 @@ pub(crate) struct ProviderResults {
     pub(crate) path_probe_pending: bool,
     /// Search-clock time after which a still-owed probe stops holding the list.
     pub(crate) path_probe_deadline_ms: u64,
+    /// The plugin worker was asked for this generation and has not answered yet.
+    /// While set, the first snapshot waits so the built-in Google/Obsidian/
+    /// calculator rows arrive in the same list publish instead of repainting
+    /// the whole panel a moment later.
+    pub(crate) plugins_pending: bool,
+    /// Search-clock time after which a still-owed plugin answer stops holding the list.
+    pub(crate) plugins_deadline_ms: u64,
     pub(crate) applications_ready: bool,
     pub(crate) everything_ready: bool,
     /// Set while the user is actively typing (the tick clears it once the query has
@@ -130,6 +139,8 @@ impl ProviderResults {
         self.path_hits.clear();
         self.path_probe_pending = false;
         self.path_probe_deadline_ms = 0;
+        self.plugins_pending = false;
+        self.plugins_deadline_ms = 0;
         self.applications_ready = false;
         self.everything_ready = !everything_expected;
         // A reset only happens on a keystroke, and any deferred snapshot belongs
@@ -165,8 +176,32 @@ impl ProviderResults {
         true
     }
 
+    /// Arm the plugin gate for this generation. Only queries that can produce
+    /// built-in plugin rows arm it, so ordinary typing pays no plugin latency.
+    pub(crate) fn expect_plugins(&mut self, now_ms: u64) {
+        self.plugins_pending = true;
+        self.plugins_deadline_ms = now_ms.saturating_add(PLUGIN_PUBLISH_GATE_MS);
+    }
+
+    pub(crate) fn answer_plugins(&mut self) {
+        self.plugins_pending = false;
+    }
+
+    /// True once, when the bounded wait expires: a wedged plugin worker must
+    /// never strand the core providers' rows.
+    pub(crate) fn plugins_budget_spent(&mut self, now_ms: u64) -> bool {
+        if !self.plugins_pending {
+            return false;
+        }
+        if now_ms < self.plugins_deadline_ms {
+            return false;
+        }
+        self.plugins_pending = false;
+        true
+    }
+
     pub(crate) fn core_ready(&self) -> bool {
-        if !self.applications_ready || self.path_probe_pending {
+        if !self.applications_ready || self.path_probe_pending || self.plugins_pending {
             return false;
         }
         // Built-in/system results must be actionable without waiting for the
@@ -184,7 +219,10 @@ impl ProviderResults {
     /// True when every provider that was asked has answered, so a snapshot can be
     /// smaller than the screen on purpose rather than by accident.
     pub(crate) fn snapshot_is_complete(&self) -> bool {
-        self.applications_ready && self.everything_ready && !self.path_probe_pending
+        self.applications_ready
+            && self.everything_ready
+            && !self.path_probe_pending
+            && !self.plugins_pending
     }
 
     pub(crate) fn merged(&self, query: &str, priorities: &[String]) -> Vec<SearchResult> {
@@ -472,6 +510,19 @@ pub(crate) fn commit_provider_results(
         // republishes it once history mode ends.
         providers.published_query.clear();
         providers.published_file_baseline = None;
+        return;
+    }
+    if publish == Publish::DeferWhileTyping && providers.plugins_pending {
+        // A keyword query is owed its built-in plugin rows; queue this snapshot
+        // rather than painting the core half and repainting the whole list when
+        // the plugin answer lands. This intentionally supersedes the
+        // `unseen_head` escape below for keyword queries: one calm publish
+        // outweighs a mid-burst jump that would repaint the list anyway. The
+        // worker is dispatched on the keystroke, so the wait is normally one
+        // round trip; `Publish::Now` bypasses the gate because the user acted
+        // on the panel and needs the typed query's rows at once.
+        providers.pending_publish = true;
+        super::paint_trace::note("list-owed-plugins", &format!("query={query}"));
         return;
     }
     let merged = providers.merged(query, priorities);
@@ -998,6 +1049,140 @@ mod tests {
             "one publish, with the calculator on top"
         );
         assert!(!providers.pending_publish);
+    }
+
+    #[test]
+    fn a_keyword_query_waits_for_plugins_and_paints_the_list_once() {
+        use windui::signal::signal;
+
+        let app = application_row("application:chrome", "Chrome");
+        let google = SearchResult {
+            id: String::from("builtin:google-search"),
+            title: String::from("Search Google: тест"),
+            subtitle: String::from("Open the Google search in the default browser"),
+            kind: ResultKind::Placeholder,
+            source: ResultSource::Plugin,
+            target: None,
+        };
+        let mut providers = ProviderResults::default();
+        providers.reset(1, Vec::new(), true);
+        providers.expect_plugins(1_000);
+        providers.applications = vec![app.clone()];
+        providers.applications_ready = true;
+        providers.everything_ready = true;
+        providers.typing_active = false;
+        let results = signal(Vec::new());
+        let version = results.version();
+
+        // Neither core provider may publish while the plugin answer is owed:
+        // publishing the application half first is the full-list repaint seen
+        // on every letter of `g "тест"` and `ob ...`.
+        commit_provider_results(
+            &mut providers,
+            "g тест",
+            &[],
+            signal(String::new()),
+            signal(0_usize),
+            signal(false),
+            results,
+            signal(false),
+            Publish::DeferWhileTyping,
+        );
+        assert_eq!(
+            results.version(),
+            version,
+            "the core snapshot waits for the built-in plugin row"
+        );
+        assert!(!providers.core_ready());
+        assert!(!providers.snapshot_is_complete());
+
+        providers.plugins = vec![google.clone()];
+        providers.answer_plugins();
+        commit_provider_results(
+            &mut providers,
+            "g тест",
+            &[],
+            signal(String::new()),
+            signal(0_usize),
+            signal(false),
+            results,
+            signal(false),
+            Publish::DeferWhileTyping,
+        );
+        assert_eq!(results.get().len(), 2);
+        assert!(
+            results
+                .get()
+                .iter()
+                .any(|row| row.id == "builtin:google-search"),
+            "the Google row lands in the one published list"
+        );
+        assert_eq!(results.get()[0].id, "application:chrome");
+        assert!(providers.core_ready());
+        assert!(providers.snapshot_is_complete());
+    }
+
+    #[test]
+    fn acting_on_the_panel_settles_a_keyword_query_without_waiting_for_plugins() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use windui::signal::signal;
+
+        let app = application_row("application:chrome", "Chrome");
+        let mut providers = ProviderResults::default();
+        providers.reset(1, Vec::new(), true);
+        providers.expect_plugins(1_000);
+        providers.applications = vec![app.clone()];
+        providers.applications_ready = true;
+        providers.everything_ready = true;
+        let providers = Rc::new(RefCell::new(providers));
+        let results = signal(Vec::new());
+        let selected_id = signal(String::new());
+        let selected_index = signal(0_usize);
+        let selection_touched = signal(false);
+
+        settle_results_for_query(
+            &providers,
+            signal(String::from("g тест")),
+            signal(Vec::new()),
+            selected_id,
+            selected_index,
+            selection_touched,
+            results,
+            signal(false),
+        );
+        assert_eq!(
+            results.get(),
+            vec![app],
+            "Enter must resolve against the typed query rather than wait for a plugin"
+        );
+        assert!(!providers.borrow().pending_publish);
+        assert!(providers.borrow().plugins_pending);
+    }
+
+    #[test]
+    fn a_stalled_plugin_worker_releases_the_gate_once_and_never_rearms_it() {
+        let mut providers = ProviderResults::default();
+        providers.reset(4, Vec::new(), true);
+        providers.expect_plugins(1_000);
+        providers.applications_ready = true;
+        providers.everything_ready = true;
+
+        assert!(!providers.core_ready());
+        assert!(!providers.plugins_budget_spent(1_449));
+        assert!(providers.plugins_budget_spent(1_450));
+        assert!(providers.core_ready(), "the bounded wait is over");
+        assert!(
+            !providers.plugins_budget_spent(9_000),
+            "it opens once, never again for this generation"
+        );
+
+        providers.expect_plugins(2_000);
+        providers.reset(5, Vec::new(), true);
+        assert!(
+            !providers.plugins_pending,
+            "a new keystroke drops the gate it replaced"
+        );
     }
 
     #[test]

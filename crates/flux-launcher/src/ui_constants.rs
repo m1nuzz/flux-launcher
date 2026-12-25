@@ -80,6 +80,14 @@ pub(crate) const SEARCH_INTERVAL: Duration = Duration::from_millis(16);
 // the keystroke, holding only non-first keys inside a <40 ms typing burst for a
 // short quiet window (see `should_defer_everything_dispatch`).
 pub(crate) const SLOW_PROVIDER_DEBOUNCE_MS: u64 = 150;
+/// How long a query that can produce built-in plugin rows waits for the plugin
+/// worker before publishing without them. Built-in keyword queries (Google,
+/// Obsidian, calculator) dispatch on the keystroke so the answer lands inside
+/// the normal provider round trip and the list paints once; this bound keeps a
+/// wedged plugin worker from stranding the panel. An Obsidian vault scan has no
+/// worker-side timeout, so a vault slower than this bound still falls back to
+/// publishing core rows first and letting the plugin answer paint later.
+pub(crate) const PLUGIN_PUBLISH_GATE_MS: u64 = 450;
 // One letter matches a large share of the index, and Everything's date sort is a
 // full sort of every match, so single-character prefixes are not sent at all.
 pub(crate) const EVERYTHING_MIN_QUERY_LEN: usize = 2;

@@ -202,6 +202,8 @@ pub(crate) fn spawn_application_pipeline(
                 &providers.applications,
                 &ghost_selected,
             );
+        } else {
+            providers.pending_publish = true;
         }
         status_for_applications.set(response.status);
     });
@@ -505,9 +507,16 @@ pub(crate) fn spawn_plugin_pipeline(
         if providers.sequence != response.sequence {
             return;
         }
+        // Whether or not the worker found rows, this generation's plugin gate
+        // is answered: the waiting snapshot can now publish once, with all
+        // plugin rows it had to contribute. If the user already settled the
+        // generation with `Publish::Now` (Enter on a still-gated panel), this
+        // commit may repaint once more to add the plugin row that the settle
+        // could not have shown - a single informative repaint, not a loop.
+        providers.answer_plugins();
+        *actions_for_plugins.borrow_mut() = response.actions;
         if response.available {
             providers.plugins = response.results;
-            *actions_for_plugins.borrow_mut() = response.actions;
             if providers.core_ready() {
                 super::paint_trace::note(
                     "commit-plugins",

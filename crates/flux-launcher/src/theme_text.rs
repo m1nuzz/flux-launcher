@@ -261,6 +261,107 @@ pub(crate) fn display_title(title: &str) -> String {
         .collect()
 }
 
+/// The portion of `query` that should be matched against a row's title.
+///
+/// Built-in keyword rows (Obsidian, Google, calculator) carry the keyword in
+/// the query even though it is not part of the result title: for `ob channels`
+/// the Obsidian row is titled `Channels`. Leaving `ob` in the highlight query
+/// made the subsequence match fail on the first `o` and bold nothing. Only
+/// `builtin:` rows are stripped: an external Flow plugin's own action keyword
+/// may collide with a builtin alias, and its titles are arbitrary. Everything
+/// and application rows keep the raw query because their provider searched all
+/// of its tokens (for `ob chann`, `onboard-channels.mjs` matched both).
+pub(crate) fn title_highlight_query(
+    source: &flux_core::ResultSource,
+    result_id: &str,
+    query: &str,
+    settings: &Settings,
+) -> String {
+    if *source != flux_core::ResultSource::Plugin || !result_id.starts_with("builtin:") {
+        return query.to_owned();
+    }
+    let trimmed = query.trim();
+    for (enabled, alias, fallback) in [
+        (settings.google_enabled, settings.google_alias.as_str(), "g"),
+        (
+            settings.obsidian_enabled,
+            settings.obsidian_alias.as_str(),
+            "ob",
+        ),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let keyword = super::builtin::normalized_keyword(alias, fallback);
+        if let Some(search) = super::builtin::search_for_keyword(trimmed, keyword) {
+            if !search.is_empty() {
+                return search.to_owned();
+            }
+        }
+    }
+    query.to_owned()
+}
+
+fn char_matches(left: char, right: char) -> bool {
+    left.eq_ignore_ascii_case(&right) || left.to_lowercase().eq(right.to_lowercase())
+}
+
+/// Characters of a truncated display title to draw in bold for `query`.
+///
+/// Query terms match independently, each preferring a contiguous case-insensitive
+/// run and falling back to an in-order subsequence. Matching the whole query as
+/// one subsequence either bolded nothing when a keyword/syntax token was absent
+/// from the title, or bolded a misleading prefix such as `onboard-cha` for
+/// `ob chann`.
+pub(crate) fn title_match_flags(title_chars: &[char], query: &str) -> Vec<bool> {
+    let terms = query
+        .split_whitespace()
+        .filter_map(|token| {
+            // Everything's `ext:mp4`, `parent:Music`, `file:zip`, `dm:today`
+            // carry their visible search text after the colon; operator-only
+            // tokens have no title text to highlight.
+            let body = token
+                .rsplit_once(':')
+                .map(|(_, rest)| rest)
+                .unwrap_or(token);
+            let chars: Vec<char> = body
+                .chars()
+                .filter(|character| {
+                    character.is_alphanumeric() || matches!(character, '_' | '-' | '.')
+                })
+                .collect();
+            // A term made purely of separators (`foo - bar`'s dash, `..`) has
+            // no search text; keeping it would bold the first matching piece
+            // of punctuation in any title.
+            (chars.iter().any(|character| character.is_alphanumeric())).then_some(chars)
+        })
+        .collect::<Vec<_>>();
+
+    let mut matched_flags = vec![false; title_chars.len()];
+    for term in terms {
+        if term.len() > title_chars.len() {
+            continue;
+        }
+        let contiguous = (0..=title_chars.len() - term.len()).find(|start| {
+            (0..term.len()).all(|offset| char_matches(title_chars[start + offset], term[offset]))
+        });
+        if let Some(start) = contiguous {
+            for flag in &mut matched_flags[start..start + term.len()] {
+                *flag = true;
+            }
+            continue;
+        }
+        let mut term_index = 0;
+        for (index, character) in title_chars.iter().enumerate() {
+            if term_index < term.len() && char_matches(*character, term[term_index]) {
+                matched_flags[index] = true;
+                term_index += 1;
+            }
+        }
+    }
+    matched_flags
+}
+
 pub(crate) fn title_match_doc(title: &str, query: &str) -> RichDoc {
     // Follow the Windows 11 type hierarchy: regular body text, with stronger
     // weight reserved for the characters matched by the current query.
@@ -274,26 +375,8 @@ pub(crate) fn title_match_doc(title: &str, query: &str) -> RichDoc {
         .fg(Color::rgba(255, 255, 255, 255));
     let mut para = Para::new();
 
-    let query_chars: Vec<char> = query
-        .trim()
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect();
-    let display_title = display_title(title);
-    let title_chars: Vec<char> = display_title.chars().collect();
-    let mut matched_flags = vec![false; title_chars.len()];
-    let mut query_index = 0;
-    for (index, character) in title_chars.iter().enumerate() {
-        if query_index < query_chars.len()
-            && character
-                .to_lowercase()
-                .eq(query_chars[query_index].to_lowercase())
-        {
-            matched_flags[index] = true;
-            query_index += 1;
-        }
-    }
+    let title_chars: Vec<char> = display_title(title).chars().collect();
+    let matched_flags = title_match_flags(&title_chars, query);
 
     let mut start = 0;
     while start < title_chars.len() {
@@ -825,5 +908,122 @@ mod tests {
         let (fallback_rgb, _) = resolve_selection_color(false, "not-a-color");
         assert_eq!(fallback_rgb, 0x4c8bf4);
         assert_eq!(selection_color_hex(fallback_rgb), "#4C8BF4");
+    }
+
+    fn bold_letters(title: &str, query: &str) -> String {
+        let title_chars: Vec<char> = display_title(title).chars().collect();
+        let flags = title_match_flags(&title_chars, query);
+        title_chars
+            .into_iter()
+            .zip(flags)
+            .filter(|(_, matched)| *matched)
+            .map(|(character, _)| character)
+            .collect()
+    }
+
+    #[test]
+    fn plugin_keyword_rows_highlight_the_search_text_not_the_keyword() {
+        let mut settings = Settings {
+            google_enabled: true,
+            google_alias: String::from("g"),
+            obsidian_enabled: true,
+            obsidian_alias: String::from("ob"),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            title_highlight_query(
+                &flux_core::ResultSource::Plugin,
+                "builtin:obsidian:notes/channels.md",
+                "ob channels",
+                &settings
+            ),
+            "channels"
+        );
+        assert_eq!(bold_letters("Channels", "channels"), "Channels");
+        assert_eq!(
+            title_highlight_query(
+                &flux_core::ResultSource::Plugin,
+                "builtin:google-search",
+                "g тест",
+                &settings
+            ),
+            "тест"
+        );
+        assert_eq!(bold_letters("Search Google: тест", "тест"), "тест");
+        // Everything rows keep every token because their provider searched all
+        // of them; only built-in rows get the keyword stripped.
+        assert_eq!(
+            title_highlight_query(
+                &flux_core::ResultSource::Everything,
+                "builtin:obsidian:notes/channels.md",
+                "ob channels",
+                &settings
+            ),
+            "ob channels"
+        );
+        // An external Flow plugin's own action keyword may collide with a
+        // builtin alias, and its titles are arbitrary: never strip there.
+        assert_eq!(
+            title_highlight_query(
+                &flux_core::ResultSource::Plugin,
+                "flow:acme.lookup:0",
+                "ob channels",
+                &settings
+            ),
+            "ob channels"
+        );
+
+        settings.obsidian_alias = String::from("vault");
+        assert_eq!(
+            title_highlight_query(
+                &flux_core::ResultSource::Plugin,
+                "builtin:obsidian:create:vault",
+                "vault channels",
+                &settings
+            ),
+            "channels"
+        );
+    }
+
+    #[test]
+    fn disabled_providers_and_non_builtin_rows_keep_the_raw_query() {
+        let settings = Settings {
+            google_enabled: false,
+            google_alias: String::from("g"),
+            obsidian_enabled: false,
+            obsidian_alias: String::from("ob"),
+            ..Default::default()
+        };
+        for source in [
+            flux_core::ResultSource::Plugin,
+            flux_core::ResultSource::BuiltIn,
+            flux_core::ResultSource::Everything,
+        ] {
+            assert_eq!(
+                title_highlight_query(&source, "builtin:google-search", "g тест", &settings),
+                "g тест",
+                "a disabled provider cannot strip its keyword"
+            );
+        }
+        // The calculator row's title is the computed answer, so the expression
+        // never matches and nothing is bold.
+        assert_eq!(bold_letters("= 2", "1+1"), "");
+    }
+
+    #[test]
+    fn multi_term_and_syntax_queries_highlight_exact_runs() {
+        // `ob` and `chann` are separate terms: the first matches `o...b` in
+        // "onboard", the second matches `chann` exactly, instead of one long
+        // greedy subsequence that bolded the whole `onboard-cha` prefix.
+        assert_eq!(bold_letters("onboard-channels.mjs", "ob chann"), "obchann");
+        let truncated = bold_letters("onboard-cha...s-DOB_PYAf.mjs", "ob chann");
+        assert!(!truncated.contains("onboard"), "no false bold prefix");
+        assert!(truncated.contains("cha"), "visible search text is bold");
+        assert_eq!(bold_letters("clip.mp4", "ext:mp4"), "mp4");
+        assert_eq!(bold_letters("ChatGPT", "chat"), "Chat");
+        assert_eq!(bold_letters("Channels", "ob channels"), "Channels");
+        // A purely-separator token has no search text and must not bold junk.
+        assert_eq!(bold_letters("Archive-2024.zip", "notes - "), "");
     }
 }

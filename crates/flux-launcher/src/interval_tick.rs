@@ -13,7 +13,7 @@ use windui::signal::Signal;
 use super::applications::ApplicationWorker;
 use super::everything::EverythingWorker;
 use super::path_probe::{is_remote_path_query, PathProbeWorker};
-use super::plugins::{FlowPluginWorker, NativePluginWorker, PluginAction};
+use super::plugins::{builtin_plugin_query, FlowPluginWorker, NativePluginWorker, PluginAction};
 use super::provider_merge::normalize_built_in_executable_targets;
 use super::provider_snapshot::{
     commit_provider_results, should_publish_initial_query_results, ProviderResults, Publish,
@@ -1054,10 +1054,13 @@ pub(crate) fn register_interval(
             // commit below still holds while another provider owes rows.
             let probe_gate_opened =
                 providers.path_probe_budget_spent(now_ms) && providers.core_ready();
+            let plugin_gate_opened =
+                providers.plugins_budget_spent(now_ms) && providers.core_ready();
             if (providers.pending_publish
                 && providers.core_ready()
                 && (query_is_quiet || providers.everything_local_exact))
                 || probe_gate_opened
+                || plugin_gate_opened
             {
                 let priority_ids = priorities_for_interval
                     .get()
@@ -1131,6 +1134,23 @@ pub(crate) fn register_interval(
         show_results_for_interval.set(has_query);
         sequence = sequence.wrapping_add(1);
         sequence_for_interval.set(sequence);
+        // Built-in keyword queries (Google, Obsidian, calculator) get their
+        // plugin worker request on the keystroke instead of the 150 ms slow
+        // debounce, and hold the first list publish until its answer arrives.
+        // Without this, the quiet tick publishes core rows first and the plugin
+        // answer repaints the whole list ~150 ms later on every letter.
+        let plugins_due_now = has_query
+            && query_char_len >= PLUGIN_MIN_QUERY_LEN
+            && builtin_plugin_query(
+                &next_query,
+                obsidian_enabled_for_interval.get(),
+                &obsidian_alias_for_interval.get(),
+                google_enabled_for_interval.get(),
+                &google_alias_for_interval.get(),
+            );
+        if plugins_due_now {
+            slow_sent_sequence = sequence;
+        }
         // A typed path is answered by the filesystem itself, not only by the
         // indexer: a volume Everything does not cover still holds real folders. A
         // share is not asked about here - one `stat` on a dead one cannot be
@@ -1172,6 +1192,9 @@ pub(crate) fn register_interval(
             }
             let mut providers = providers_for_interval.borrow_mut();
             providers.reset(sequence, built_in_results.clone(), everything_expected);
+            if plugins_due_now {
+                providers.expect_plugins(now_ms);
+            }
             pending_everything = None;
             if !auto_enable_now {
                 // An OFF transition can land on the same tick as a keystroke;
@@ -1310,8 +1333,24 @@ pub(crate) fn register_interval(
                 "Searching applications, Everything and native Flow plugins...",
             ));
             // Applications stay immediate so the top row answers within a
-            // single tick; slow providers follow through the debounced path.
+            // single tick; slow providers follow through the debounced path,
+            // except built-in keyword queries which dispatch right away.
             application_worker.request(sequence, next_query.clone());
+            if plugins_due_now {
+                super::paint_trace::note(
+                    "request-plugins",
+                    &format!("query={next_query} immediate=true"),
+                );
+                plugin_worker.request(
+                    sequence,
+                    next_query.clone(),
+                    obsidian_enabled_for_interval.get(),
+                    obsidian_alias_for_interval.get(),
+                    google_enabled_for_interval.get(),
+                    google_alias_for_interval.get(),
+                );
+                native_plugin_worker.request(sequence, next_query.clone());
+            }
         }
         if let Some(status) = window_hit_status.take() {
             status_for_interval.set(status);

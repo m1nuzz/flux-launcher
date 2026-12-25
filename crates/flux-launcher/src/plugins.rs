@@ -185,6 +185,35 @@ pub fn execute_async(action: PluginAction) {
         .expect("failed to create Flow plugin action thread");
 }
 
+/// Whether this query can produce rows from the built-in calculator, Google, or
+/// Obsidian providers, checked from the keyword prefix alone so the UI tick can
+/// arm the plugin publish gate without running the Obsidian vault scan. The
+/// actual scan still happens on `FlowPluginWorker`'s thread.
+pub(crate) fn builtin_plugin_query(
+    query: &str,
+    obsidian_enabled: bool,
+    obsidian_keyword: &str,
+    google_enabled: bool,
+    google_keyword: &str,
+) -> bool {
+    if super::builtin_calc::owns_query(query) {
+        return true;
+    }
+    let has_google_search = google_enabled
+        && super::builtin::search_for_keyword(
+            query,
+            super::builtin::normalized_keyword(google_keyword, "g"),
+        )
+        .is_some_and(|search| !search.is_empty());
+    let has_obsidian_search = obsidian_enabled
+        && super::builtin::search_for_keyword(
+            query,
+            super::builtin::normalized_keyword(obsidian_keyword, "ob"),
+        )
+        .is_some_and(|search| !search.is_empty());
+    has_google_search || has_obsidian_search
+}
+
 fn query_plugins(plugins: &[PluginDescriptor], request: PluginRequest) -> PluginQueryResponse {
     let candidates = plugins
         .iter()
@@ -493,6 +522,73 @@ mod tests {
             actions.get("builtin:calculator"),
             Some(PluginAction::CopyText(text)) if text == "2"
         ));
+    }
+
+    #[test]
+    fn builtin_keyword_gate_matches_only_queries_that_can_produce_plugin_rows() {
+        let query = |value: &str| builtin_plugin_query(value, true, "ob", true, "g");
+        assert!(query("1+1"), "the calculator answers expressions");
+        assert!(query("g тест"), "Google keyword plus search text");
+        assert!(query("g:тест"), "colon form of the Google keyword");
+        assert!(query("ob notes"), "Obsidian keyword plus search text");
+        assert!(query("ob create Daily"), "Obsidian create form");
+        assert!(!query("g"), "empty search text has no row");
+        assert!(!query("g "), "empty search text has no row");
+        assert!(!query("ob"), "empty search text has no row");
+        assert!(!query("chat"), "no keyword prefix");
+        assert!(!query("obsidian"), "keyword needs a token boundary");
+        assert!(
+            !builtin_plugin_query("g тест", true, "ob", false, "g"),
+            "a disabled Google provider cannot add a row"
+        );
+        assert!(
+            !builtin_plugin_query("ob notes", false, "ob", true, "g"),
+            "a disabled Obsidian provider cannot add a row"
+        );
+        assert!(!builtin_plugin_query("custom thing", true, "ob", true, "g"));
+    }
+
+    #[test]
+    fn builtin_keyword_gate_agrees_with_the_builtin_providers() {
+        // Calculator and Google are pure, so they can be compared to the real
+        // providers. The Obsidian provider answers from the vaults installed on
+        // this machine (`%APPDATA%\\obsidian\\obsidian.json`), so including it
+        // here would make the test fail on any machine without Obsidian - its
+        // keyword parsing is covered by the direct gate test above instead.
+        let cases = [
+            ("1+1", false, "ob", true, "g"),
+            ("g тест", false, "ob", true, "g"),
+            ("g:тест", false, "ob", true, "g"),
+            ("G ТЕСТ", false, "ob", true, "g"),
+            ("find:notes", false, "ob", true, "find"),
+            ("ob", false, "ob", true, "g"),
+            ("chatgpt", false, "ob", true, "g"),
+            ("1+1", false, "ob", false, "g"),
+            ("g тест", false, "ob", false, "g"),
+        ];
+        for (query, obsidian_enabled, obsidian_keyword, google_enabled, google_keyword) in cases {
+            let request = BuiltinQuery {
+                query: String::from(query),
+                obsidian_enabled,
+                obsidian_keyword: String::from(obsidian_keyword),
+                google_enabled,
+                google_keyword: String::from(google_keyword),
+            };
+            let providers_answer = query_builtin_providers(&request)
+                .iter()
+                .any(|builtin| builtin.result.source == flux_core::ResultSource::Plugin);
+            assert_eq!(
+                builtin_plugin_query(
+                    query,
+                    obsidian_enabled,
+                    obsidian_keyword,
+                    google_enabled,
+                    google_keyword
+                ),
+                providers_answer,
+                "the gate and the built-in providers must agree on {query:?}"
+            );
+        }
     }
 
     #[test]
