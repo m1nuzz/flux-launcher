@@ -3,15 +3,16 @@ use std::time::{Duration, Instant};
 
 use flux_core::{ResultKind, SearchResult};
 
+use super::filename_fold::fold_filename;
 use crate::applications::canonical_application_id;
 
 /// Rows fetched per Everything query. The IPC scan cost is dominated by sorting
 /// and counting all matches, so 1024 rows costs about 1 ms more than 16 while
 /// giving the next keystroke enough rows to answer locally in ~1 ms.
 pub(crate) const WINDOW_MAX_RESULTS: u32 = 1024;
-const WINDOW_CACHE_CAPACITY: usize = 2;
+const WINDOW_CACHE_CAPACITY: usize = 4;
 /// Maximum age of a cached window before we stop serving exact answers from it.
-pub(crate) const WINDOW_TTL: Duration = Duration::from_secs(2);
+pub(crate) const WINDOW_TTL: Duration = Duration::from_secs(5);
 const MIN_WINDOW_QUERY_LEN: usize = 2;
 const MAX_RESULTS: usize = 16;
 
@@ -50,6 +51,9 @@ struct WindowEntry {
     title: ByteRange,
     folder_idx: u32,
     date_modified: u64,
+    /// The filename contains a character whose Everything folding is not
+    /// modelled locally, so a local miss does not prove Everything would miss.
+    opaque: bool,
 }
 
 /// The newest matches of `base` in Everything's own result order, kept as a
@@ -61,9 +65,10 @@ struct WindowEntry {
 /// order Everything would return them in, including how it interleaves folders
 /// and files. Rows outside the window come later in Everything's own order, so
 /// a query with 16 matches inside the window has its exact top-16 right here —
-/// provided no sort tie crosses the window's last row and every row is plain
-/// ASCII (Everything 1.4 ignores diacritics by default, which an ASCII local
-/// substring filter cannot reproduce).
+/// provided no sort tie crosses the window's last row and no unmodelled
+/// non-ASCII character could also match the query before the sixteenth match
+/// (Everything 1.4 ignores Latin diacritics by default, which `fold_filename`
+/// reproduces locally; characters outside that table act as barriers).
 #[derive(Clone, Debug)]
 pub(crate) struct EverythingWindow {
     pub(crate) base: String,
@@ -88,13 +93,12 @@ impl EverythingWindow {
     /// Everything order. Accepts an iterator so the caller never needs a second
     /// owned copy of the IPC reply's strings.
     ///
-    /// Returns `None` when the window cannot be used to certify anything:
-    /// * an empty filename hides a real match from the local filter;
-    /// * a non-ASCII filename may be matched by `pokemon` -> `Pokémon` under
-    ///   Everything's default ignore-diacritics mode (verified live on 1.4.1),
-    ///   while the local ASCII substring filter would reject it. Failing closed
-    ///   here keeps the certificate sound at the cost of no local hits on
-    ///   diacritic/Cyrillic-heavy corpora (those fall back to direct IPC).
+    /// Returns `None` only for an empty filename (an empty entry breaks the
+    /// order/filter contract). Non-ASCII filenames are folded with
+    /// `fold_filename` so `pokemon` matches `Pokémon` exactly like Everything;
+    /// characters outside the verified fold table mark the row opaque, and a
+    /// query-specific check fails closed only when an opaque row could still
+    /// affect the top sixteen.
     pub(crate) fn from_display_rows<I>(base: String, rows: I, complete: bool) -> Option<Self>
     where
         I: IntoIterator<Item = (String, String, u64)>,
@@ -107,10 +111,10 @@ impl EverythingWindow {
         let mut folder_ids: HashMap<String, u32> = HashMap::new();
 
         for (title, folder, date_modified) in rows {
-            if title.is_empty() || !title.is_ascii() {
+            if title.is_empty() {
                 return None;
             }
-            let name_lower = title.to_lowercase();
+            let (name_lower, opaque) = fold_filename(&title);
             let name = push_range(&mut text, name_lower.as_bytes());
             let title_range = push_range(&mut text, title.as_bytes());
             let folder_idx = if let Some(&index) = folder_ids.get(&folder) {
@@ -126,6 +130,7 @@ impl EverythingWindow {
                 title: title_range,
                 folder_idx,
                 date_modified,
+                opaque,
             });
         }
 
@@ -173,28 +178,39 @@ impl EverythingWindow {
         }
         // Filter in window order: rows are already in Everything's result
         // order, so the rows kept here are the rows Everything would return
-        // for `q`, in the same order.
-        let matched: Vec<&WindowEntry> = self
-            .entries
-            .iter()
-            .filter(|entry| self.slice(entry.name).contains(q))
-            .take(MAX_RESULTS)
-            .collect();
+        // for `q`, in the same order. An opaque row that does not match locally
+        // still might match under Everything, so it refuses certification until
+        // 16 definite matches have already been found ahead of it.
+        let mut matched: Vec<&WindowEntry> = Vec::with_capacity(MAX_RESULTS);
+        for entry in &self.entries {
+            if self.slice(entry.name).contains(q) {
+                matched.push(entry);
+                if matched.len() == MAX_RESULTS {
+                    break;
+                }
+            } else if entry.opaque {
+                return None;
+            }
+        }
         if matched.len() < MAX_RESULTS && !self.complete {
             // Fewer than 16 matches inside the window: rows outside the window
             // come later in Everything's order than the window tail, so the
             // real top-16 is unknown unless the window holds every match.
             return None;
         }
-        if let (false, Some(sixteenth), Some(last)) = (
-            self.complete,
-            matched.get(MAX_RESULTS - 1),
-            self.entries.last(),
-        ) {
+        if let (false, Some(sixteenth)) = (self.complete, matched.get(MAX_RESULTS - 1)) {
             // A tie group at the cutoff can be split or reordered by Everything's
             // parallel date-merge depending on the query. Refuse certification
-            // whenever the 16th match's timestamp equals the window's last row.
-            if sixteenth.date_modified == last.date_modified {
+            // whenever the 16th match's timestamp equals the window's last row,
+            // or an unmodelled opaque row sits beyond the 16th match with a
+            // timestamp at least as new as that cutoff.
+            let after_cutoff_tie = self
+                .entries
+                .iter()
+                .any(|entry| entry.opaque && entry.date_modified >= sixteenth.date_modified);
+            if sixteenth.date_modified == self.entries.last().map_or(0, |last| last.date_modified)
+                || after_cutoff_tie
+            {
                 return None;
             }
         }
@@ -399,9 +415,10 @@ mod tests {
     }
 
     #[test]
-    fn non_ascii_and_empty_filenames_fail_closed() {
+    fn folded_diacritics_match_and_keep_display_case() {
         // Everything 1.4 ignores diacritics by default: `pokemon` matches
-        // `Pokémon.lnk`, which an ASCII substring filter would drop.
+        // `Pokémon.lnk`, and the local fold must certify it with its original
+        // title while refusing Cyrillic/other opaque rows that could interfere.
         let rows: Vec<(String, String, u64)> = std::iter::once((
             String::from("Pokémon.lnk"),
             String::from("C:\\dir"),
@@ -415,10 +432,67 @@ mod tests {
             )
         }))
         .collect();
-        assert!(EverythingWindow::from_display_rows(String::from("po"), rows, false).is_none());
+        let window = EverythingWindow::from_display_rows(String::from("po"), rows, false)
+            .expect("foldable window builds");
+        let found = window
+            .exact_results_for("pokemon")
+            .expect("diacritic row folds to pokemon");
+        assert_eq!(found.len(), 16);
+        // `.lnk` display titles omit the shortcut extension.
+        assert_eq!(found[0].title, "Pokémon");
+        assert_eq!(found[1].title, "pokemon_00.txt");
 
         let empty = vec![(String::new(), String::from("C:\\dir"), 1u64)];
         assert!(EverythingWindow::from_display_rows(String::from("po"), empty, true).is_none());
+    }
+
+    #[test]
+    fn opaque_rows_guard_only_before_the_sixteenth_match() {
+        let cyrillic = || (String::from("фото.png"), String::from("C:\\dir"), 1u64);
+        // Opaque row ahead of 16 matches could itself match in Everything
+        // (e.g. `ß` for some queries), so certification must fail closed.
+        let early: Vec<(String, String, u64)> = (0..16)
+            .map(|i| {
+                (
+                    format!("pokemon_{i}.txt"),
+                    String::from("C:\\dir"),
+                    9000u64 - i,
+                )
+            })
+            .collect();
+        let mut blocking = vec![cyrillic()];
+        blocking.extend(early.clone());
+        assert!(
+            EverythingWindow::from_display_rows(String::from("po"), blocking, false)
+                .expect("window builds")
+                .exact_results_for("pokemon")
+                .is_none()
+        );
+        // Same opaque row after 16 definite matches cannot change the top 16.
+        let mut rows = early;
+        rows.push(cyrillic());
+        let found = EverythingWindow::from_display_rows(String::from("po"), rows, false)
+            .expect("window builds")
+            .exact_results_for("pokemon")
+            .expect("opaque row after the 16th match is harmless");
+        assert_eq!(found.len(), 16);
+
+        // In a complete window with fewer than 16 matches, a non-matching
+        // opaque row anywhere refuses the query too.
+        let complete_rows = vec![
+            (
+                String::from("pokemon_a.txt"),
+                String::from("C:\\dir"),
+                10u64,
+            ),
+            cyrillic(),
+        ];
+        assert!(
+            EverythingWindow::from_display_rows(String::from("po"), complete_rows, true)
+                .expect("window builds")
+                .exact_results_for("pokemon")
+                .is_none()
+        );
     }
 
     #[test]
@@ -461,17 +535,20 @@ mod tests {
     #[test]
     fn cache_evicts_oldest_beyond_capacity_and_respects_ttl() {
         let mut cache = EverythingWindowCache::default();
-        for (i, base) in ["re", "rep", "repo"].iter().enumerate() {
-            let mut w = EverythingWindow::from_names(base, vec!["report.txt"], true);
+        for i in 0..=WINDOW_CACHE_CAPACITY {
+            let base = format!("zz{i}");
+            let mut w =
+                EverythingWindow::from_names(&base, vec![&format!("{base}_unique.txt")], true);
             w.created = Instant::now()
                 .checked_sub(Duration::from_secs(i as u64))
                 .unwrap_or_else(Instant::now);
             cache.insert(w);
         }
-        // Oldest inserted (`re`) was pushed out by WINDOW_CACHE_CAPACITY (2).
-        assert!(cache.exact_results("re").is_none());
-        assert!(cache.exact_results("repo").is_some());
-        assert!(cache.exact_results("report").is_some());
+        // Oldest inserted (`zz0`) was pushed out by WINDOW_CACHE_CAPACITY.
+        assert!(cache.exact_results("zz0_unique").is_none());
+        assert!(cache.exact_results("zz1_unique").is_some());
+        let newest_base = format!("zz{}_unique", WINDOW_CACHE_CAPACITY);
+        assert!(cache.exact_results(&newest_base).is_some());
 
         let mut expired = EverythingWindow::from_names("zz", vec!["zz_old.txt"], true);
         expired.created = Instant::now()
@@ -530,9 +607,9 @@ mod tests {
             }
         }
 
-        // 2 slots, exactly WINDOW_MAX_RESULTS entries each, and a flat text
-        // arena no larger than twice the initial reserve (no growth across
-        // rotations).
+        // WINDOW_CACHE_CAPACITY slots, exactly WINDOW_MAX_RESULTS entries
+        // each, and a flat text arena no larger than twice the initial
+        // reserve (no growth across rotations).
         assert!(max_windows <= WINDOW_CACHE_CAPACITY);
         assert_eq!(max_entries_capacity, WINDOW_MAX_RESULTS as usize);
         assert!(max_text_capacity <= (WINDOW_MAX_RESULTS as usize) * 160);
@@ -607,6 +684,82 @@ mod tests {
             }
         }
         assert!(certified > 0, "generator must exercise certified answers");
+    }
+
+    /// Same soundness property over windows that mix foldable Latin diacritics
+    /// (`Pokémon`, `café`, `Müller`) with opaque rows (Cyrillic, `ß`, CJK).
+    /// Expected rows are computed by folding every non-opaque filename the same
+    /// way Everything folds it; any accepted certificate must equal that list.
+    #[test]
+    fn certificate_with_diacritics_and_opaque_rows_matches_folded_brute_force() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let names = [
+            "Pokémon.lnk",
+            "pokemon_red.txt",
+            "Pokéball.iso",
+            "pok",
+            "po_decoy.txt",
+            "café.txt",
+            "cafe_menu.txt",
+            "Müller.pdf",
+            "muller.txt",
+            "фото_pokemon.png",
+            "Straße.txt",
+            "ポケモン_pok.png",
+        ];
+        let mut certified = 0usize;
+        for _case in 0..300 {
+            let row_count = 16 + (next() % 60) as usize;
+            let complete = next() % 5 == 0;
+            let rows: Vec<(String, String, u64)> = (0..row_count)
+                .map(|i| {
+                    let stamp = if next() % 6 == 0 {
+                        5000
+                    } else {
+                        100_000 - i as u64
+                    };
+                    let name = names[(next() as usize) % names.len()];
+                    (String::from(name), String::from("C:\\dir"), stamp)
+                })
+                .collect();
+            let window =
+                EverythingWindow::from_display_rows(String::from("po"), rows.clone(), complete)
+                    .expect("no empty filenames");
+            for q in ["po", "pok", "poke", "pokemon", "po_decoy"] {
+                let Some(found) = window.exact_results_for(q) else {
+                    continue;
+                };
+                certified += 1;
+                let mut expected = Vec::new();
+                for (name, folder, _) in &rows {
+                    // A local substring match is always definite (ASCII letters
+                    // fold to themselves); `opaque` only makes local misses
+                    // inconclusive, which the barrier already screens out.
+                    let (folded, _) = fold_filename(name);
+                    if folded.contains(q) {
+                        expected.push(make_everything_result(name, folder));
+                        if expected.len() == 16 {
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(
+                    found.len(),
+                    expected.len(),
+                    "q={q} must not invent or drop matches"
+                );
+                let found_ids: Vec<_> = found.iter().map(|r| r.id.clone()).collect();
+                let expected_ids: Vec<_> = expected.iter().map(|r| r.id.clone()).collect();
+                assert_eq!(found_ids, expected_ids, "q={q}");
+            }
+        }
+        assert!(certified > 0, "mixed corpus must certify some answers");
     }
 
     #[test]

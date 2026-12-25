@@ -16,6 +16,7 @@ mod cli;
 mod color_picker;
 mod everything;
 mod everything_window;
+mod filename_fold;
 mod fullscreen;
 mod history_priorities;
 mod host_protocol;

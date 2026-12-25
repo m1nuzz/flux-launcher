@@ -306,6 +306,7 @@ pub(crate) fn register_interval(
     let mut last_query = String::new();
     let mut last_auto_enable_everything = auto_enable_everything_for_interval.get();
     let mut last_query_change_ms: u64 = 0;
+    let mut pending_everything: Option<PendingEverythingDispatch> = None;
     let mut slow_sent_sequence: u64 = 0;
     let mut path_probe_sent_sequence: u64 = 0;
     let mut last_fitted_height: i32 = 0;
@@ -820,8 +821,11 @@ pub(crate) fn register_interval(
         last_auto_enable_everything = auto_enable_now;
         let query_changed = next_query != last_query;
         let has_query = !next_query.trim().is_empty();
+        let previous_query;
+        let ms_since_previous_change;
         if query_changed {
-            last_query = next_query.clone();
+            previous_query = std::mem::replace(&mut last_query, next_query.clone());
+            ms_since_previous_change = now_ms.saturating_sub(last_query_change_ms);
             last_query_change_ms = now_ms;
             super::paint_trace::note(
                 "query",
@@ -857,6 +861,23 @@ pub(crate) fn register_interval(
                     );
                     native_plugin_worker.request(sequence, next_query.clone());
                 }
+            }
+            // A coalesced burst query dispatches once its quiet window has
+            // passed without another keystroke.
+            let due_everything = pending_everything
+                .as_ref()
+                .filter(|pending| now_ms >= pending.due_ms)
+                .map(|pending| (pending.sequence, pending.norm_query.clone()));
+            if let Some((pending_sequence, norm_q)) = due_everything {
+                pending_everything = None;
+                super::paint_trace::note(
+                    "request-everything",
+                    &format!(
+                        "query={next_query} bytes={} coalesced=true",
+                        norm_q.len()
+                    ),
+                );
+                everything_worker.request(pending_sequence, norm_q);
             }
             // Everything can be enabled in Settings while the query on screen
             // was typed with the provider off. That generation never asked it,
@@ -1015,6 +1036,7 @@ pub(crate) fn register_interval(
                 && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN;
             let mut providers = providers_for_interval.borrow_mut();
             providers.reset(sequence, built_in_results.clone(), everything_expected);
+            pending_everything = None;
             if everything_expected {
                 let norm_q = normalize_everything_query(&next_query);
                 if let Some(rows) = providers.everything_windows.exact_results(&norm_q) {
@@ -1030,12 +1052,31 @@ pub(crate) fn register_interval(
                         "everything-window-hit",
                         &format!("query={norm_q}"),
                     );
+                } else if should_defer_everything_dispatch(
+                    &previous_query,
+                    &next_query,
+                    ms_since_previous_change,
+                ) {
+                    // Mid-burst: hold the request on the UI side for one quiet
+                    // window so a burst of keys collapses into one IPC scan
+                    // instead of letting an intermediate query start and make
+                    // the final query queue behind it. Local window hits above
+                    // never defer.
+                    pending_everything = Some(PendingEverythingDispatch {
+                        sequence,
+                        norm_query: norm_q,
+                        due_ms: now_ms.saturating_add(EVERYTHING_BURST_QUIET_MS),
+                    });
+                    super::paint_trace::note(
+                        "defer-everything",
+                        &format!("query={next_query}"),
+                    );
                 } else {
                     // Plain queries fetch a 1024-row window so the following
                     // keystroke can often be served locally in ~1 ms; syntax
-                    // queries need only their own 16-row round trip. Either way
-                    // the request goes out on the keystroke, so no query pays a
-                    // debounce or inter-request gap.
+                    // queries need only their own 16-row round trip. Outside a
+                    // burst the request still goes out on the keystroke, so
+                    // normal typing pays no debounce or inter-request gap.
                     super::paint_trace::note(
                         "request-everything",
                         &format!("query={next_query} bytes={}", norm_q.len()),
@@ -1240,6 +1281,39 @@ pub(crate) fn register_interval(
     })
 }
 
+/// Quiet window (in ms) a deferred Everything burst must hold before its
+/// request is handed to the worker. 24 ms is one to two 16 ms search ticks.
+const EVERYTHING_BURST_QUIET_MS: u64 = 24;
+/// Query changes arriving closer together than this belong to one burst.
+const EVERYTHING_BURST_KEY_GAP_MS: u64 = 40;
+
+struct PendingEverythingDispatch {
+    sequence: u64,
+    norm_query: String,
+    due_ms: u64,
+}
+
+/// True when an Everything IPC dispatch should wait one quiet window rather
+/// than fire on this keystroke. Once an Everything query starts it cannot be
+/// cancelled: if a burst of keys dispatches its first intermediate state at
+/// t=0, backspaces/keys at t=20 and t=40 can leave the worker picking up an
+/// intermediate query at t=55 and running it to t=110 while the final query
+/// waits behind it. Deferring only deletions and sub-40 ms bursts keeps single
+/// keystrokes and normal >=40 ms typing immediate, and never delays window hits.
+pub(crate) fn should_defer_everything_dispatch(
+    previous_query: &str,
+    next_query: &str,
+    ms_since_previous_change: u64,
+) -> bool {
+    if previous_query.is_empty() || next_query.is_empty() {
+        return false;
+    }
+    if next_query.len() < previous_query.len() {
+        return true;
+    }
+    ms_since_previous_change < EVERYTHING_BURST_KEY_GAP_MS
+}
+
 /// Debounce gate for slow providers (Flow-style switchMap): an expensive
 /// search fires only for a query generation that survived settled without
 /// further keystrokes, at most once per generation.
@@ -1273,7 +1347,26 @@ pub(crate) fn everything_reenable_needs_request(
 
 #[cfg(test)]
 mod tests {
-    use super::{everything_reenable_needs_request, slow_providers_due, PairFollow};
+    use super::{
+        everything_reenable_needs_request, should_defer_everything_dispatch, slow_providers_due,
+        PairFollow,
+    };
+
+    #[test]
+    fn everything_burst_coalescing_spares_first_keys_and_normal_typing() {
+        // First query from an empty field is always immediate.
+        assert!(!should_defer_everything_dispatch("", "re", 5));
+        // Clearing the field is handled synchronously elsewhere.
+        assert!(!should_defer_everything_dispatch("report", "", 5));
+        // Normal typing at >=40 ms inter-key never defers.
+        assert!(!should_defer_everything_dispatch("re", "repo", 80));
+        assert!(!should_defer_everything_dispatch("repo", "repor", 40));
+        // Fast typing burst and any backspace defer so the worker never runs
+        // an intermediate query ahead of the settled one.
+        assert!(should_defer_everything_dispatch("wi", "win", 13));
+        assert!(should_defer_everything_dispatch("report", "repo", 20));
+        assert!(should_defer_everything_dispatch("report", "repo", 500));
+    }
 
     #[test]
     fn enabling_everything_asks_for_the_query_already_on_screen() {
