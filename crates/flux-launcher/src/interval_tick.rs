@@ -1079,7 +1079,7 @@ pub(crate) fn register_interval(
                     // normal typing pays no debounce or inter-request gap.
                     super::paint_trace::note(
                         "request-everything",
-                        &format!("query={next_query} bytes={}", norm_q.len()),
+                        &format!("query={norm_q} bytes={}", norm_q.len()),
                     );
                     everything_worker.request(sequence, norm_q);
                 }
