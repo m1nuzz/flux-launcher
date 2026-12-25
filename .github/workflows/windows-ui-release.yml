@@ -200,6 +200,7 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ inputs.release_tag }}
+          target_commitish: ${{ github.sha }}
           name: Flux Launcher ${{ inputs.release_tag }}
           prerelease: ${{ inputs.release_channel == 'beta' }}
           make_latest: ${{ inputs.release_channel == 'stable' }}
