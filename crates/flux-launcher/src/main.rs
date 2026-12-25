@@ -472,10 +472,9 @@ fn main() {
         Rc::clone(&provider_results),
         priorities,
         history_mode,
-        auto_enable_everything,
         everything_installed,
         everything_status,
-        settings.auto_enable_everything,
+        Arc::clone(&shared_settings),
     );
 
     let path_probe_worker = background_tasks::spawn_path_probe_pipeline(
@@ -764,7 +763,6 @@ fn main() {
         priorities,
         scroll_request_for_rows,
         Rc::clone(&plugin_actions),
-        auto_enable_everything,
         obsidian_enabled,
         obsidian_alias,
         google_enabled,

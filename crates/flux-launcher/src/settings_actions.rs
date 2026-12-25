@@ -63,6 +63,7 @@ pub(crate) fn apply_settings(ui: &SettingsUi, ctx: &mut EventCtx) {
     )
     .unwrap_or(DEFAULT_LAUNCHER_HEIGHT);
     let mut check_due = false;
+    let mut everything_turned_off = false;
     if let Ok(mut settings) = ui.shared_settings.write() {
         let auto_enable_previous = settings.auto_enable_everything;
         settings.activation_hotkey = configuration;
@@ -97,6 +98,7 @@ pub(crate) fn apply_settings(ui: &SettingsUi, ctx: &mut EventCtx) {
         ui.update_interval_hours
             .set(settings.update_interval_hours.to_string());
         settings.auto_enable_everything = ui.auto_enable_everything.get();
+        everything_turned_off = auto_enable_previous && !settings.auto_enable_everything;
         settings.obsidian_enabled = ui.obsidian_enabled.get();
         settings.obsidian_alias = ui.obsidian_alias.get();
         settings.google_enabled = ui.google_enabled.get();
@@ -170,6 +172,16 @@ pub(crate) fn apply_settings(ui: &SettingsUi, ctx: &mut EventCtx) {
             settings.launcher_width, settings.launcher_height
         );
         check_due = settings.update_checks_enabled && update_check_due(&settings);
+    }
+    if everything_turned_off {
+        // Drop the disabled provider's rows before the immediate refresh below
+        // merges providers, instead of waiting one tick for the OFF cleanup.
+        let mut providers = ui.providers.borrow_mut();
+        providers.everything.clear();
+        providers.everything_ready = true;
+        providers.everything_local_exact = false;
+        providers.everything_windows.clear();
+        providers.pending_publish = true;
     }
     super::provider_snapshot::refresh_merged_results(
         &ui.providers,

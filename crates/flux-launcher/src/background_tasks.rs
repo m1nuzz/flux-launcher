@@ -222,10 +222,9 @@ pub(crate) fn spawn_everything_pipeline(
     providers: Rc<RefCell<ProviderResults>>,
     priorities: Signal<Vec<PriorityEntry>>,
     history_mode: Signal<bool>,
-    auto_enable_everything: Signal<bool>,
     everything_installed: Signal<bool>,
     everything_status: Signal<String>,
-    settings_auto_enable: bool,
+    shared_settings: Arc<RwLock<Settings>>,
 ) -> EverythingWorker {
     let query_for_everything = query;
     let results_for_everything = results;
@@ -238,7 +237,11 @@ pub(crate) fn spawn_everything_pipeline(
     let providers_for_everything = Rc::clone(&providers);
     let priorities_for_everything = priorities;
     let history_mode_for_everything = history_mode;
-    let auto_enable_everything_for_response = auto_enable_everything;
+    let settings_for_everything_response = Arc::clone(&shared_settings);
+    let settings_auto_enable = shared_settings
+        .read()
+        .map(|settings| settings.auto_enable_everything)
+        .unwrap_or(false);
     let everything_installed_for_response = everything_installed;
     let everything_status_for_response = everything_status;
     let everything_sender = app.channel::<EverythingResponse>(move |_, response| {
@@ -271,7 +274,14 @@ pub(crate) fn spawn_everything_pipeline(
                 providers.pending_publish = true;
             }
         };
-        if !auto_enable_everything_for_response.get() {
+        // Runtime gates follow the applied setting, not the Settings draft
+        // signal: a switch click only becomes active after Apply persists it
+        // (and starts the service when enabling).
+        let auto_enable_now = settings_for_everything_response
+            .read()
+            .map(|settings| settings.auto_enable_everything)
+            .unwrap_or(false);
+        if !auto_enable_now {
             if response.sequence == current_seq && response.query == current_norm {
                 let mut providers = providers_for_everything.borrow_mut();
                 if providers.sequence == current_seq {
