@@ -545,6 +545,70 @@ mod tests {
         );
     }
 
+    /// Deterministic pseudo-random windows: whenever the certificate accepts a
+    /// continuation query, the returned rows must equal the brute-force filtered
+    /// top-16 in window order. Refusing (None) is always allowed.
+    #[test]
+    fn certificate_never_returns_wrong_rows_across_generated_windows() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut certified = 0usize;
+        for case in 0..200 {
+            let row_count = 16 + (next() % 80) as usize;
+            let complete = next() % 5 == 0;
+            let rows: Vec<(String, String, u64)> = (0..row_count)
+                .map(|i| {
+                    let stamp = if next() % 7 == 0 {
+                        5000
+                    } else {
+                        10_000 - i as u64
+                    };
+                    let prefix = if next() % 2 == 0 { "re" } else { "ab" };
+                    (
+                        format!("{prefix}{}_{i:03}.txt", next() % 3),
+                        String::from("C:\\dir"),
+                        stamp,
+                    )
+                })
+                .collect();
+            let Some(window) =
+                EverythingWindow::from_display_rows(String::from("re"), rows.clone(), complete)
+            else {
+                continue;
+            };
+            for _ in 0..8 {
+                let q = match next() % 4 {
+                    0 => String::from("re"),
+                    1 => String::from("re0"),
+                    2 => String::from("re1"),
+                    _ => String::from("re2"),
+                };
+                let Some(found) = window.exact_results_for(&q) else {
+                    continue;
+                };
+                certified += 1;
+                let mut expected = Vec::new();
+                for (name, folder, _) in &rows {
+                    if name.to_lowercase().contains(&q.to_lowercase()) {
+                        expected.push(make_everything_result(name, folder));
+                        if expected.len() == 16 {
+                            break;
+                        }
+                    }
+                }
+                let found_ids: Vec<_> = found.iter().map(|r| r.id.clone()).collect();
+                let expected_ids: Vec<_> = expected.iter().map(|r| r.id.clone()).collect();
+                assert_eq!(found_ids, expected_ids, "case {case} q={q}");
+            }
+        }
+        assert!(certified > 0, "generator must exercise certified answers");
+    }
+
     #[test]
     fn joins_windows_paths_unc_and_root_without_duplicate_separator() {
         assert_eq!(
