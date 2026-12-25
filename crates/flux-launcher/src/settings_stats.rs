@@ -698,6 +698,7 @@ mod tests {
             guard.record_launch("application:steam", "Steam");
             guard.remember_history_selection("steam", "application:steam");
             guard.remember_file_pick("report", r"file:C:\Old\a.txt", r"C:\Old\a.txt", 10);
+            guard.prioritize_frequent_files = true;
         }
         let history = Rc::new(RefCell::new(vec![String::from("steam")]));
         let cursor = signal(Some(3_usize));
@@ -711,7 +712,8 @@ mod tests {
         assert!(settings.read().unwrap().history_selections.is_empty());
         assert!(settings.read().unwrap().history_selection_times.is_empty());
         assert!(settings.read().unwrap().query_file_picks.is_empty());
-        assert!(!settings.read().unwrap().prioritize_frequent_files);
+        // Clear history wipes recorded usage rows, not the user's toggle switches.
+        assert!(settings.read().unwrap().prioritize_frequent_files);
         assert_eq!(
             usage.get(),
             "No committed searches yet. Run a search to see stats here."

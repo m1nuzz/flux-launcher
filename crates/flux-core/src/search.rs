@@ -60,16 +60,21 @@ pub struct RankingContext<'a> {
     pub history_selections: Option<&'a HashMap<String, String>>,
     pub file_picks: Option<&'a HashMap<String, FilePick>>,
     pub prioritize_frequent_files: bool,
+    pub prioritize_frequent_apps: bool,
+    pub remember_query_picks: bool,
     pub now_unix: u64,
 }
 
 impl<'a> RankingContext<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         priorities: &'a [String],
         launch_counts: &'a HashMap<String, LaunchCount>,
         history_selections: &'a HashMap<String, String>,
         file_picks: &'a HashMap<String, FilePick>,
         prioritize_frequent_files: bool,
+        prioritize_frequent_apps: bool,
+        remember_query_picks: bool,
         now_unix: u64,
     ) -> Self {
         Self {
@@ -78,6 +83,8 @@ impl<'a> RankingContext<'a> {
             history_selections: Some(history_selections),
             file_picks: Some(file_picks),
             prioritize_frequent_files,
+            prioritize_frequent_apps,
+            remember_query_picks,
             now_unix,
         }
     }
@@ -89,12 +96,56 @@ impl<'a> RankingContext<'a> {
             history_selections: None,
             file_picks: None,
             prioritize_frequent_files: false,
+            prioritize_frequent_apps: false,
+            remember_query_picks: false,
             now_unix: 0,
         }
     }
 
     pub fn without_history() -> Self {
         Self::priorities_only(&[])
+    }
+}
+
+/// Query-side inputs that stay the same for every row of one ranking pass.
+///
+/// Normalizing the query, parsing its path form and looking up the remembered
+/// picks used to run once per row; a 64-row page repeated that work 64 times.
+/// [`rank_results_with_context`] prepares it once and every row reads it.
+pub(crate) struct PreparedRankQuery<'a> {
+    normalized: String,
+    path_query: Option<String>,
+    remembered_application: Option<&'a str>,
+    remembered_file: Option<&'a str>,
+}
+
+impl<'a> PreparedRankQuery<'a> {
+    pub(crate) fn new(query: &str, context: &RankingContext<'a>) -> Self {
+        let normalized = normalize(query);
+        let path_query = path_query_text(&normalized);
+        let picks_active = !normalized.is_empty() && context.remember_query_picks;
+        let remembered_application = if picks_active {
+            context
+                .history_selections
+                .and_then(|selections| selections.get(&normalized))
+                .map(String::as_str)
+        } else {
+            None
+        };
+        let remembered_file = if picks_active {
+            context
+                .file_picks
+                .and_then(|picks| picks.get(&normalized))
+                .map(|pick| pick.id.as_str())
+        } else {
+            None
+        };
+        Self {
+            normalized,
+            path_query,
+            remembered_application,
+            remembered_file,
+        }
     }
 }
 
@@ -155,28 +206,40 @@ impl SearchResult {
     }
 
     pub(crate) fn priority_relevance(&self, query: &str, context: &RankingContext<'_>) -> RankKey {
-        let query = normalize(query);
+        let prepared = PreparedRankQuery::new(query, context);
+        self.priority_relevance_prepared(&prepared, context)
+    }
+
+    pub(crate) fn priority_relevance_prepared(
+        &self,
+        prepared: &PreparedRankQuery<'_>,
+        context: &RankingContext<'_>,
+    ) -> RankKey {
+        let query = &prepared.normalized;
         let title = normalize(&self.title);
         let subtitle = normalize(&self.subtitle);
         // Compared against the full path rather than the leaf: `C:\Tools\cmd` names
         // a place, and the folder itself has to win over its own contents no matter
         // which provider listed it. A query that is not a path leaves every row at
         // the same tier, so nothing else on screen reorders.
-        let path_tier = path_query_text(&query).map_or(NO_PATH_MATCH, |path_query| {
-            path_match_tier(self.target.as_deref().unwrap_or_default(), &path_query)
-        });
+        let path_tier = prepared
+            .path_query
+            .as_deref()
+            .map_or(NO_PATH_MATCH, |path_query| {
+                path_match_tier(self.target.as_deref().unwrap_or_default(), path_query)
+            });
         let (provider_tier, title_tier) = match self.source {
-            ResultSource::ApplicationCatalog => (0, match_app_title(&title, &query)),
-            ResultSource::BuiltIn => (1, match_app_title(&title, &query)),
-            ResultSource::Plugin => (2, match_app_title(&title, &query)),
+            ResultSource::ApplicationCatalog => (0, match_app_title(&title, query)),
+            ResultSource::BuiltIn => (1, match_app_title(&title, query)),
+            ResultSource::Plugin => (2, match_app_title(&title, query)),
             ResultSource::Everything | ResultSource::FileSystem => match self.kind {
-                ResultKind::Application => (3, match_app_title(&title, &query)),
+                ResultKind::Application => (3, match_app_title(&title, query)),
                 ResultKind::Command | ResultKind::Placeholder | ResultKind::File => {
-                    (4, match_file_title(&title, &query))
+                    (4, match_file_title(&title, query))
                 }
             },
         };
-        let subtitle_match = if !query.is_empty() && subtitle.contains(&query) {
+        let subtitle_match = if !query.is_empty() && subtitle.contains(query.as_str()) {
             0
         } else {
             1
@@ -201,26 +264,20 @@ impl SearchResult {
         } else {
             (1, 0)
         };
-        let preferred = if query.is_empty() {
+        let preferred = if query.is_empty() || !context.remember_query_picks {
             1
         } else if is_application {
-            let chosen = context
-                .history_selections
-                .and_then(|selections| selections.get(&query))
-                .is_some_and(|id| id == &self.id);
-            u8::from(!chosen)
-        } else if is_file && !context.prioritize_frequent_files {
-            let chosen = context
-                .file_picks
-                .and_then(|picks| picks.get(&query))
-                .is_some_and(|pick| pick.id == self.id);
-            u8::from(!chosen)
+            u8::from(prepared.remembered_application != Some(self.id.as_str()))
+        } else if is_file {
+            u8::from(prepared.remembered_file != Some(self.id.as_str()))
         } else {
             1
         };
         let usage_score = if query.is_empty() {
             0
-        } else if is_application || (is_file && context.prioritize_frequent_files) {
+        } else if (is_application && context.prioritize_frequent_apps)
+            || (is_file && context.prioritize_frequent_files)
+        {
             context
                 .launch_counts
                 .and_then(|counts| counts.get(&self.id))

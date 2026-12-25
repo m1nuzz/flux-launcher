@@ -6,6 +6,7 @@ mod app_hotkeys;
 mod app_identity;
 mod app_scan;
 mod app_shell;
+mod app_watch;
 mod applications;
 mod background_tasks;
 mod builtin;
@@ -14,10 +15,13 @@ mod builtin_obsidian;
 mod cli;
 mod color_picker;
 mod everything;
+mod everything_window;
+mod filename_fold;
 mod fullscreen;
 mod history_priorities;
 mod host_protocol;
 mod hotkeys;
+mod icon_images;
 mod input_keys;
 mod interval_tick;
 mod key_handlers;
@@ -218,6 +222,8 @@ fn main() {
     let visual_preview_generation = signal(0_u64);
     let clear_query_on_activation = signal(settings.clear_query_on_activation);
     let prioritize_frequent_files = signal(settings.prioritize_frequent_files);
+    let prioritize_frequent_apps = signal(settings.prioritize_frequent_apps);
+    let remember_query_picks = signal(settings.remember_query_picks);
     let start_with_windows = signal(settings.start_with_windows);
     let auto_enable_everything = signal(settings.auto_enable_everything);
     let update_checks_enabled = signal(settings.update_checks_enabled);
@@ -467,10 +473,9 @@ fn main() {
         Rc::clone(&provider_results),
         priorities,
         history_mode,
-        auto_enable_everything,
         everything_installed,
         everything_status,
-        settings.auto_enable_everything,
+        Arc::clone(&shared_settings),
     );
 
     let path_probe_worker = background_tasks::spawn_path_probe_pipeline(
@@ -689,6 +694,8 @@ fn main() {
         launcher_preview_text,
         clear_query_on_activation,
         prioritize_frequent_files,
+        prioritize_frequent_apps,
+        remember_query_picks,
         start_with_windows,
         auto_enable_everything,
         update_checks_enabled,
@@ -757,7 +764,6 @@ fn main() {
         priorities,
         scroll_request_for_rows,
         Rc::clone(&plugin_actions),
-        auto_enable_everything,
         obsidian_enabled,
         obsidian_alias,
         google_enabled,

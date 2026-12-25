@@ -1,4 +1,4 @@
-use super::search::{RankingContext, SearchResult};
+use super::search::{PreparedRankQuery, RankingContext, SearchResult};
 
 pub fn matches_search_text(candidate: &str, query: &str) -> bool {
     PreparedQuery::new(query).matches(candidate, &mut String::new())
@@ -152,19 +152,26 @@ pub(crate) fn match_file_title(title: &str, query: &str) -> u8 {
 }
 
 pub fn is_application_path(path: &str) -> bool {
-    let lower = normalize(path);
-    if lower.ends_with(".exe")
-        || lower.ends_with(".lnk")
-        || lower.ends_with(".bat")
-        || lower.ends_with(".cmd")
-        || lower.ends_with(".url")
+    // Suffix checks on the trimmed bytes, so the history scan can classify a
+    // thousand launch targets without allocating a lowercased copy of each.
+    let trimmed = path.trim();
+    let bytes = trimmed.as_bytes();
+    let ends_with = |suffix: &[u8]| {
+        bytes.len() >= suffix.len()
+            && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    };
+    if ends_with(b".exe")
+        || ends_with(b".lnk")
+        || ends_with(b".bat")
+        || ends_with(b".cmd")
+        || ends_with(b".url")
     {
         return true;
     }
     // `.com` is an executable extension and also the tail of every email address,
     // and mailto files sit in ordinary folders: `elisam@nvidia.com` is an address,
     // not a program, and treating it as one puts junk above what the user typed.
-    lower.ends_with(".com") && !lower.contains('@')
+    ends_with(b".com") && !trimmed.contains('@')
 }
 
 pub(crate) fn normalize(value: &str) -> String {
@@ -343,7 +350,8 @@ pub fn rank_results_with_context(
     results: &mut [SearchResult],
     context: &RankingContext<'_>,
 ) {
-    results.sort_by_cached_key(|result| result.priority_relevance(query, context));
+    let prepared = PreparedRankQuery::new(query, context);
+    results.sort_by_cached_key(|result| result.priority_relevance_prepared(&prepared, context));
 }
 
 #[cfg(test)]
@@ -856,6 +864,8 @@ mod tests {
             empty_selections(),
             empty_picks(),
             false,
+            true,
+            false,
             1_000,
         );
         rank_results_with_context("ChatGPT", &mut results, &context);
@@ -886,6 +896,8 @@ mod tests {
             &selections,
             empty_picks(),
             false,
+            false,
+            true,
             1_000,
         );
         rank_results_with_context("chatgpt", &mut results, &context);
@@ -894,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn file_pick_boosts_a_file_only_while_file_usage_ranking_is_off() {
+    fn file_pick_boosts_the_chosen_file_in_both_ranking_modes() {
         let remembered = everything_file_row(r"C:\Reports\old.txt", "old.txt", r"C:\Reports");
         let newer = everything_file_row(r"C:\Reports\new.txt", "new.txt", r"C:\Reports");
         let mut picks = HashMap::new();
@@ -906,6 +918,7 @@ mod tests {
                 updated_unix: 500,
             },
         );
+        // OFF + picks on: the chosen file tops the newest-first order.
         let mut results = vec![newer.clone(), remembered.clone()];
         let off = RankingContext::new(
             &[],
@@ -913,11 +926,15 @@ mod tests {
             empty_selections(),
             &picks,
             false,
+            false,
+            true,
             1_000,
         );
         rank_results_with_context("report", &mut results, &off);
         assert_eq!(results[0].id, remembered.id);
 
+        // ON + picks on: the remembered choice still wins over frequency
+        // (preferred outranks the usage key by contract).
         let mut results = vec![newer.clone(), remembered.clone()];
         let on = RankingContext::new(
             &[],
@@ -925,12 +942,29 @@ mod tests {
             empty_selections(),
             &picks,
             true,
+            false,
+            true,
             1_000,
         );
         rank_results_with_context("report", &mut results, &on);
+        assert_eq!(results[0].id, remembered.id);
+
+        // Picks memory off: no boost in either mode.
+        let mut results = vec![newer.clone(), remembered.clone()];
+        let picks_off = RankingContext::new(
+            &[],
+            empty_launches(),
+            empty_selections(),
+            &picks,
+            true,
+            false,
+            false,
+            1_000,
+        );
+        rank_results_with_context("report", &mut results, &picks_off);
         assert_eq!(
             results[0].id, newer.id,
-            "picks are ignored when file ranking is on"
+            "picks are ignored when pick memory is off"
         );
     }
 
@@ -946,6 +980,8 @@ mod tests {
             &launch_counts,
             empty_selections(),
             empty_picks(),
+            false,
+            false,
             false,
             1_000,
         );
@@ -970,6 +1006,8 @@ mod tests {
             empty_selections(),
             empty_picks(),
             true,
+            false,
+            false,
             1_000,
         );
         rank_results_with_context("report", &mut results, &on);
@@ -998,6 +1036,8 @@ mod tests {
             empty_selections(),
             empty_picks(),
             true,
+            true,
+            false,
             1_000,
         );
         rank_results_with_context("tool", &mut results, &context);
@@ -1027,10 +1067,92 @@ mod tests {
             &selections,
             empty_picks(),
             true,
+            true,
+            true,
             1_000,
         );
         rank_results_with_context("", &mut results, &context);
         assert_eq!(results[0].id, first.id);
         assert_eq!(results[1].id, second.id);
+    }
+
+    /// Manual regression guard for the ranking hot path at maximum counters.
+    /// Run with `cargo test -p flux-core --release -- --ignored --nocapture bench_rank_results`.
+    #[test]
+    #[ignore]
+    fn bench_rank_results_max_counters() {
+        use std::time::Instant;
+
+        let launches = (0..1024)
+            .map(|index| {
+                (
+                    format!(r"file:C:\Bench\item-{index}.txt"),
+                    LaunchCount {
+                        title: format!("item-{index}"),
+                        count: 10,
+                        target: Some(format!(r"C:\Bench\item-{index}.txt")),
+                        last_used_unix: 1_000,
+                        frecency_score: 10_000,
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let selections = (0..256)
+            .map(|index| (format!("query-{index}"), format!("application:app-{index}")))
+            .collect::<HashMap<_, _>>();
+        let picks = (0..256)
+            .map(|index| {
+                (
+                    format!("query-{index}"),
+                    FilePick {
+                        id: format!(r"file:C:\Bench\item-{index}.txt"),
+                        target: format!(r"C:\Bench\item-{index}.txt"),
+                        updated_unix: 1_000,
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let mut rows = Vec::with_capacity(64);
+        for index in 0..32 {
+            rows.push(everything_file_row(
+                &format!(r"C:\Bench\item-{index}.txt"),
+                &format!("item-{index}.txt"),
+                r"C:\Bench",
+            ));
+        }
+        for index in 0..32 {
+            rows.push(app_row(
+                &format!("application:app-{index}"),
+                &format!("App {index}"),
+                ResultSource::ApplicationCatalog,
+            ));
+        }
+        let context = RankingContext::new(
+            &[],
+            &launches,
+            &selections,
+            &picks,
+            true,
+            true,
+            true,
+            1_000_000,
+        );
+        let iterations = 2_000;
+        let mut copies = (0..iterations).map(|_| rows.clone()).collect::<Vec<_>>();
+        let start = Instant::now();
+        for copy in &mut copies {
+            rank_results_with_context("item-1", copy, &context);
+        }
+        let prepared_us = start.elapsed().as_secs_f64() * 1_000_000.0 / iterations as f64;
+        let start = Instant::now();
+        for copy in &mut copies {
+            copy.sort_by_cached_key(|result| result.priority_relevance("item-1", &context));
+        }
+        let per_row_us = start.elapsed().as_secs_f64() * 1_000_000.0 / iterations as f64;
+        println!(
+            "bench_rank_results_max_counters: prepared {prepared_us:.1} us/query, per-row prepare {per_row_us:.1} us/query ({} rows, {} iterations)",
+            rows.len(),
+            iterations
+        );
     }
 }

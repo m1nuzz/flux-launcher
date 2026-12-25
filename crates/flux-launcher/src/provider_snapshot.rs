@@ -4,12 +4,13 @@ use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 
 use flux_core::{
-    is_application_path, matches_search_text, normalized_path_key, now_unix, path_query_text,
-    rank_results_with_context, PriorityEntry, RankingContext, ResultSource, SearchResult, Settings,
+    is_application_path, normalized_path_key, now_unix, path_query_text, rank_results_with_context,
+    PreparedQuery, PriorityEntry, RankingContext, ResultSource, SearchResult, Settings,
 };
 use windui::signal::Signal;
 
 use super::applications::canonical_application_id;
+use super::everything_window::EverythingWindowCache;
 use super::path_cache::PathCache;
 use super::provider_merge::{
     merge_application_duplicates, preserve_everything_file_order, trace_query_probe,
@@ -47,6 +48,11 @@ pub(crate) struct ProviderResults {
     pub(crate) built_in: Vec<SearchResult>,
     pub(crate) applications: Vec<SearchResult>,
     pub(crate) everything: Vec<SearchResult>,
+    pub(crate) everything_windows: EverythingWindowCache,
+    /// True when `self.everything` already holds a proven-exact answer for the
+    /// current generation (`self.sequence`), so commits need not wait for a
+    /// typing-quiet pause to show exact rows.
+    pub(crate) everything_local_exact: bool,
     pub(crate) plugins: Vec<SearchResult>,
     pub(crate) native_plugins: Vec<SearchResult>,
     /// Places the filesystem probe resolved for this generation. Chained before
@@ -118,6 +124,7 @@ impl ProviderResults {
         self.built_in = built_in;
         self.applications.clear();
         self.everything.clear();
+        self.everything_local_exact = false;
         self.plugins.clear();
         self.native_plugins.clear();
         self.path_hits.clear();
@@ -169,7 +176,8 @@ impl ProviderResults {
         // and the second one repaints every row under the stable top hit.
         // A confirmed place is as actionable as a built-in command: without this
         // clause a path query would wait the indexer's whole round trip, and the
-        // exact place would never reach the screen at all.
+        // exact place would never reach the screen at all. `snapshot_is_complete`
+        // stays false until the answer lands.
         self.everything_ready || !self.built_in.is_empty() || !self.path_hits.is_empty()
     }
 
@@ -204,6 +212,12 @@ impl ProviderResults {
             prioritize_frequent_files: settings_guard
                 .as_ref()
                 .is_some_and(|settings| settings.prioritize_frequent_files),
+            prioritize_frequent_apps: settings_guard
+                .as_ref()
+                .is_some_and(|settings| settings.prioritize_frequent_apps),
+            remember_query_picks: settings_guard
+                .as_ref()
+                .is_some_and(|settings| settings.remember_query_picks),
             now_unix: now_unix(),
         };
         let mut seen_ids = HashSet::new();
@@ -245,7 +259,10 @@ impl ProviderResults {
             for entry in &settings.priority_entries {
                 excluded_file_ids.insert(entry.id.clone());
             }
-            if !prioritize_files {
+            // Keep the remembered pick out of the date-order preserve list
+            // whenever pick memory can boost it; otherwise date order would
+            // overwrite the boost.
+            if context.remember_query_picks {
                 if let Some(pick) = settings.file_pick_for(query) {
                     excluded_file_ids.insert(pick.id.clone());
                 }
@@ -275,20 +292,33 @@ fn is_ordinary_history_query(query: &str) -> bool {
         })
 }
 
-fn history_candidate_matches(result: &SearchResult, query: &str) -> bool {
-    if matches_search_text(&result.title, query) {
-        return true;
-    }
-    let Some(target) = result.target.as_deref() else {
-        return false;
-    };
-    let trimmed = target.trim().trim_end_matches(['\\', '/']);
+/// Candidate match for one stored target: its file name or its parent folder
+/// name answering the query. Mirrors what `SearchResult::from_existing_path`
+/// exposes as title and parent, so a non-matching history entry is skipped
+/// before the existence cache and the row's allocations. The query is prepared
+/// once per ranking pass instead of once per entry.
+fn history_target_matches(target: &str, prepared: &PreparedQuery, scratch: &mut String) -> bool {
+    let place = target.trim().trim_matches('"');
+    let trimmed = place.trim_end_matches(['\\', '/']);
     let (parent, file_name) = trimmed
         .rsplit_once(['\\', '/'])
         .map_or(("", trimmed), |(parent, name)| (parent, name));
     let parent_name = parent.rsplit(['\\', '/']).next().unwrap_or(parent);
-    (!file_name.is_empty() && matches_search_text(file_name, query))
-        || (!parent_name.is_empty() && matches_search_text(parent_name, query))
+    (!file_name.is_empty() && prepared.matches(file_name, scratch))
+        || (!parent_name.is_empty() && prepared.matches(parent_name, scratch))
+}
+
+#[cfg(test)]
+fn history_candidate_matches(result: &SearchResult, query: &str) -> bool {
+    let prepared = PreparedQuery::new(query);
+    let mut scratch = String::new();
+    if prepared.matches(&result.title, &mut scratch) {
+        return true;
+    }
+    result
+        .target
+        .as_deref()
+        .is_some_and(|target| history_target_matches(target, &prepared, &mut scratch))
 }
 
 /// History-backed file candidates: pinned files, the file remembered for this
@@ -318,40 +348,51 @@ fn collect_history_files(
             push(&entry.target);
         }
     }
-    if !settings.prioritize_frequent_files {
+    if settings.remember_query_picks {
         if let Some(pick) = settings.file_pick_for(query) {
             push(&pick.target);
         }
     }
-    if let Some(id) = settings.history_selection_for(query) {
-        if let Some(path) = id.strip_prefix("file:") {
-            if is_application_path(path) {
-                push(path);
+    if settings.remember_query_picks {
+        if let Some(id) = settings.history_selection_for(query) {
+            if let Some(path) = id.strip_prefix("file:") {
+                if is_application_path(path) {
+                    push(path);
+                }
             }
         }
     }
-    for (id, entry) in &settings.launch_counts {
-        if !id.starts_with("file:") {
-            continue;
-        }
-        let Some(target) = entry.target.as_deref() else {
-            continue;
-        };
-        if is_application_path(target) || settings.prioritize_frequent_files {
-            push(target);
+    // Both frequency switches off means no launch-count entry can inject a row:
+    // skip the whole scan instead of classifying every stored target.
+    if settings.prioritize_frequent_apps || settings.prioritize_frequent_files {
+        for (id, entry) in &settings.launch_counts {
+            if !id.starts_with("file:") {
+                continue;
+            }
+            let Some(target) = entry.target.as_deref() else {
+                continue;
+            };
+            let is_app_path = is_application_path(target);
+            if (is_app_path && settings.prioritize_frequent_apps)
+                || (!is_app_path && settings.prioritize_frequent_files)
+            {
+                push(target);
+            }
         }
     }
+    let prepared = PreparedQuery::new(query);
+    let mut scratch = String::new();
     let mut seen_paths = HashSet::new();
     let mut rows = Vec::new();
     for target in targets {
         let key = target.to_ascii_lowercase();
-        if !seen_paths.insert(key) || !cache.is_valid(&target) {
+        if !seen_paths.insert(key)
+            || !history_target_matches(&target, &prepared, &mut scratch)
+            || !cache.is_valid(&target)
+        {
             continue;
         }
-        let row = SearchResult::from_existing_path(&target);
-        if history_candidate_matches(&row, query) {
-            rows.push(row);
-        }
+        rows.push(SearchResult::from_existing_path(&target));
     }
     rows
 }
@@ -436,7 +477,7 @@ pub(crate) fn commit_provider_results(
     let merged = providers.merged(query, priorities);
     let shown = results.get();
     let defer = publish == Publish::DeferWhileTyping;
-    let hold = defer && providers.typing_active;
+    let hold = defer && providers.typing_active && !providers.everything_local_exact;
     // Both holds below exist to stop the panel rebuilding the same rows twice for
     // one keystroke, or collapsing to a shorter list for a frame. Neither is a
     // reason to hide a result the user has not seen yet: the applications provider
@@ -558,6 +599,7 @@ pub(crate) fn commit_provider_results(
             selected_id.set(id);
         }
     }
+    let merged_len = merged.len();
     if merged != results.get() {
         super::paint_trace::note(
             "list-write",
@@ -571,7 +613,20 @@ pub(crate) fn commit_provider_results(
                 selected_index.get()
             ),
         );
+        super::shell_icon_cache::shell_icon_worker().begin_result_list();
         results.set(merged);
+    }
+    if super::paint_trace::enabled() {
+        let ev_paths = providers
+            .everything
+            .iter()
+            .map(|r| r.target.clone().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("|");
+        super::paint_trace::note(
+            "publish-done",
+            &format!("query={query} rows={merged_len} ev_paths={ev_paths}"),
+        );
     }
 }
 
@@ -717,6 +772,7 @@ pub(crate) fn refresh_merged_results(
     providers.published_query = query.get();
     providers.pending_publish = false;
     drop(providers);
+    super::shell_icon_cache::shell_icon_worker().begin_result_list();
     results.set(merged);
 }
 
@@ -1731,7 +1787,10 @@ mod tests {
 
     #[test]
     fn frequent_old_cmd_is_injected_above_newer_everything_rows() {
-        let mut settings = Settings::default();
+        let mut settings = Settings {
+            prioritize_frequent_apps: true,
+            ..Default::default()
+        };
         let now = now_unix();
         for _ in 0..4 {
             settings.record_launch_at(
@@ -1784,7 +1843,10 @@ mod tests {
 
     #[test]
     fn pinned_and_remembered_files_are_injected_when_old() {
-        let mut settings = Settings::default();
+        let mut settings = Settings {
+            remember_query_picks: true,
+            ..Default::default()
+        };
         settings.add_priority(flux_core::PriorityEntry {
             id: String::from(r"file:C:\Old\report-keep.txt"),
             title: String::from("report-keep"),
@@ -1856,7 +1918,10 @@ mod tests {
         let new_prefix = everything_file(r"C:\New\report-z.txt");
         let new_exact = everything_file(r"C:\New\report");
         let old_used = everything_file(r"C:\Old\report-old.txt");
-        let settings = Settings::default();
+        let settings = Settings {
+            remember_query_picks: true,
+            ..Default::default()
+        };
         let providers = providers_with_history(
             settings,
             &[r"C:\Old\report-old.txt"],
@@ -1917,6 +1982,139 @@ mod tests {
     }
 
     #[test]
+    fn remembered_cmd_is_injected_with_picks_on_while_frequent_cmd_needs_apps_switch() {
+        // Toggle 1 OFF + toggle 3 ON: the remembered .cmd is injected and
+        // boosted, the frequently used .cmd is not injected at all.
+        let remembered = SearchResult::from_existing_path(r"C:\Scripts\remembered.cmd");
+        let frequent = SearchResult::from_existing_path(r"C:\Scripts\frequent.cmd");
+        let newer = vec![
+            everything_file(r"C:\New\script-a.txt"),
+            everything_file(r"C:\New\script-b.txt"),
+        ];
+        let mut settings = Settings {
+            remember_query_picks: true,
+            ..Default::default()
+        };
+        settings.remember_file_pick(
+            "script",
+            &remembered.id,
+            r"C:\Scripts\remembered.cmd",
+            now_unix(),
+        );
+        let now = now_unix();
+        for _ in 0..4 {
+            settings.record_launch_at(
+                r"file:C:\Scripts\frequent.cmd",
+                "frequent",
+                Some(r"C:\Scripts\frequent.cmd"),
+                now,
+            );
+        }
+        let providers = providers_with_history(
+            settings,
+            &[r"C:\Scripts\remembered.cmd", r"C:\Scripts\frequent.cmd"],
+            newer.clone(),
+        );
+
+        let merged = providers.merged("script", &[]);
+        assert_eq!(merged[0].id, remembered.id);
+        assert!(merged.iter().any(|row| row.id == remembered.id));
+        assert!(
+            !merged.iter().any(|row| row.id == frequent.id),
+            "frequent .cmd must not be injected while the apps switch is off"
+        );
+
+        // Toggle 1 ON (picks still on): the frequent .cmd joins candidates
+        // and its usage boost applies.
+        let mut settings = Settings {
+            remember_query_picks: true,
+            prioritize_frequent_apps: true,
+            ..Default::default()
+        };
+        settings.remember_file_pick(
+            "script",
+            &remembered.id,
+            r"C:\Scripts\remembered.cmd",
+            now_unix(),
+        );
+        for _ in 0..4 {
+            settings.record_launch_at(
+                r"file:C:\Scripts\frequent.cmd",
+                "frequent",
+                Some(r"C:\Scripts\frequent.cmd"),
+                now,
+            );
+        }
+        let providers = providers_with_history(
+            settings,
+            &[r"C:\Scripts\remembered.cmd", r"C:\Scripts\frequent.cmd"],
+            newer,
+        );
+        let merged = providers.merged("script", &[]);
+        assert!(merged.iter().any(|row| row.id == frequent.id));
+    }
+
+    #[test]
+    fn all_off_ranking_ignores_populated_usage_selections_and_picks() {
+        // Dormancy contract: with every switch off, populated usage state
+        // produces exactly the same order and candidates as empty state.
+        let new_prefix = everything_file(r"C:\New\report-z.txt");
+        let new_exact = everything_file(r"C:\New\report");
+        let old_used = everything_file(r"C:\Old\report-old.txt");
+        let old_app = SearchResult::from_existing_path(r"C:\Scripts\report.cmd");
+
+        let mut populated = Settings::default();
+        populated.launch_counts.insert(
+            old_used.id.clone(),
+            flux_core::LaunchCount {
+                title: String::from("report-old.txt"),
+                count: 12,
+                target: Some(r"C:\Old\report-old.txt".to_owned()),
+                last_used_unix: now_unix(),
+                frecency_score: 50_000,
+            },
+        );
+        populated.launch_counts.insert(
+            old_app.id.clone(),
+            flux_core::LaunchCount {
+                title: String::from("report.cmd"),
+                count: 9,
+                target: Some(r"C:\Scripts\report.cmd".to_owned()),
+                last_used_unix: now_unix(),
+                frecency_score: 40_000,
+            },
+        );
+        populated
+            .history_selections
+            .insert(String::from("report"), old_used.id.clone());
+        populated.remember_file_pick("report", &old_used.id, r"C:\Old\report-old.txt", now_unix());
+        assert!(!populated.prioritize_frequent_files);
+        assert!(!populated.prioritize_frequent_apps);
+        assert!(!populated.remember_query_picks);
+
+        // The app-path .cmd is not part of the Everything rows: it can only
+        // enter through the gated injection, so its presence would mean the
+        // apps switch leaked.
+        let history_paths = [r"C:\Old\report-old.txt", r"C:\Scripts\report.cmd"];
+        let newer = vec![new_prefix.clone(), new_exact.clone(), old_used.clone()];
+        let populated_providers = providers_with_history(populated, &history_paths, newer.clone());
+        let empty_providers = providers_with_history(Settings::default(), &[], newer);
+
+        let with_data = populated_providers.merged("report", &[]);
+        let without_data = empty_providers.merged("report", &[]);
+        assert_eq!(
+            ids(&with_data),
+            ids(&without_data),
+            "usage state must not change anything while every switch is off"
+        );
+        assert_eq!(with_data[0].id, new_prefix.id, "date order untouched");
+        assert!(
+            !with_data.iter().any(|row| row.id == old_app.id),
+            "frequent app-path injection stays off"
+        );
+    }
+
+    #[test]
     fn decayed_zero_score_keeps_newer_file_above_old_history_candidate() {
         let new_row = SearchResult::file(
             r"C:\Alpha\report.txt".to_owned(),
@@ -1956,19 +2154,23 @@ mod tests {
     }
 
     #[test]
-    fn on_mode_ignores_file_picks_without_clearing_them_and_clear_history_resets() {
+    fn on_mode_applies_file_picks_without_clearing_them_and_clear_history_resets() {
         let new_row = everything_file(r"C:\New\report-z.txt");
         let old_row = everything_file(r"C:\Old\report-old.txt");
         let mut settings = Settings::default();
         settings.remember_file_pick("report", &old_row.id, r"C:\Old\report-old.txt", now_unix());
         settings.prioritize_frequent_files = true;
+        settings.remember_query_picks = true;
         let providers = providers_with_history(
             settings,
             &[r"C:\Old\report-old.txt"],
             vec![new_row.clone(), old_row.clone()],
         );
+        // ON + picks on: the remembered choice still outranks newer rows
+        // (preferred outranks the usage key by contract)...
         let merged = providers.merged("report", &[]);
-        assert_eq!(merged[0].id, new_row.id);
+        assert_eq!(merged[0].id, old_row.id);
+        // ...and ranking never clears the stored pick.
         assert!(providers
             .settings
             .as_ref()
@@ -1985,5 +2187,66 @@ mod tests {
         let after_clear = providers.merged("report", &[]);
         assert_eq!(after_clear[0].id, new_row.id);
         assert_eq!(after_clear[1].id, old_row.id);
+    }
+
+    /// Manual regression guard for the merge hot path at maximum counters.
+    /// Run with `cargo test -p flux-launcher --release -- --ignored --nocapture bench_merged`.
+    #[test]
+    #[ignore]
+    fn bench_merged_max_counters() {
+        use std::time::Instant;
+
+        let now = now_unix();
+        let targets = (0..1024)
+            .map(|index| format!(r"C:\Bench\tool-{index:03}.cmd"))
+            .collect::<Vec<_>>();
+        let target_refs = targets.iter().map(String::as_str).collect::<Vec<_>>();
+        let everything = (0..16)
+            .map(|index| everything_file(&format!(r"C:\New\backup-{index:02}.txt")))
+            .collect::<Vec<_>>();
+        let mut base = Settings::default();
+        for target in &targets {
+            for _ in 0..2 {
+                base.record_launch_at(
+                    &format!("file:{target}"),
+                    target.rsplit('\\').next().unwrap_or(target),
+                    Some(target),
+                    now,
+                );
+            }
+        }
+        let iterations = 200;
+        for (label, settings) in [
+            (
+                "all-off",
+                Settings {
+                    prioritize_frequent_apps: false,
+                    prioritize_frequent_files: false,
+                    remember_query_picks: false,
+                    ..base.clone()
+                },
+            ),
+            (
+                "all-on",
+                Settings {
+                    prioritize_frequent_apps: true,
+                    prioritize_frequent_files: true,
+                    remember_query_picks: true,
+                    ..base
+                },
+            ),
+        ] {
+            let providers = providers_with_history(settings, &target_refs, everything.clone());
+            let start = Instant::now();
+            for _ in 0..iterations {
+                let merged = providers.merged("backup", &[]);
+                std::hint::black_box(merged.len());
+            }
+            println!(
+                "bench_merged_max_counters {label}: {:.1} us/query ({} iterations)",
+                start.elapsed().as_secs_f64() * 1_000_000.0 / iterations as f64,
+                iterations
+            );
+        }
     }
 }

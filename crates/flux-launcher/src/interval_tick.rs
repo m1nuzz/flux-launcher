@@ -178,7 +178,6 @@ pub(crate) fn register_interval(
     priorities: Signal<Vec<PriorityEntry>>,
     scroll_request: Signal<bool>,
     plugin_actions: Rc<RefCell<HashMap<String, PluginAction>>>,
-    auto_enable_everything: Signal<bool>,
     obsidian_enabled: Signal<bool>,
     obsidian_alias: Signal<String>,
     google_enabled: Signal<bool>,
@@ -232,7 +231,7 @@ pub(crate) fn register_interval(
     let priorities_for_interval = priorities;
     let scroll_request_for_interval = scroll_request;
     let actions_for_interval = Rc::clone(&plugin_actions);
-    let auto_enable_everything_for_interval = auto_enable_everything;
+    let settings_for_interval_geometry = Arc::clone(&shared_settings);
     let obsidian_enabled_for_interval = obsidian_enabled;
     let obsidian_alias_for_interval = obsidian_alias;
     let google_enabled_for_interval = google_enabled;
@@ -304,9 +303,15 @@ pub(crate) fn register_interval(
     // they say.
     let search_clock = std::time::Instant::now();
     let mut last_query = String::new();
+    let mut last_auto_enable_everything = settings_for_interval_geometry
+        .read()
+        .map(|settings| settings.auto_enable_everything)
+        .unwrap_or(false);
     let mut last_query_change_ms: u64 = 0;
+    let mut pending_everything: Option<PendingEverythingDispatch> = None;
+    let mut everything_catch_up_deadline_ms: u64 = 0;
+    let mut everything_catch_up_next_ms: u64 = 0;
     let mut slow_sent_sequence: u64 = 0;
-    let mut everything_sent_sequence: u64 = 0;
     let mut path_probe_sent_sequence: u64 = 0;
     let mut last_fitted_height: i32 = 0;
     let visual_preview_process = visual_preview_slot;
@@ -318,7 +323,6 @@ pub(crate) fn register_interval(
     let mut sequence = 0_u64;
     let mut model = SearchModel::new();
     let position_for_interval = window_position.clone();
-    let settings_for_interval_geometry = Arc::clone(&shared_settings);
     let size_for_interval = window_size.clone();
     let settings_for_update_interval = Arc::clone(&shared_settings);
     let update_sender_for_interval = update_sender.clone();
@@ -448,7 +452,10 @@ pub(crate) fn register_interval(
             && !everything_plugins_smoke_reported
         {
             let installed = everything_installed_for_interval.get();
-            let auto_enable = auto_enable_everything_for_interval.get();
+            let auto_enable = settings_for_interval_geometry
+                .read()
+                .map(|settings| settings.auto_enable_everything)
+                .unwrap_or(false);
             let status = everything_status_for_interval.get();
             eprintln!(
                 "Everything Plugins UI: tab_visible=true everything_section=true auto_enable_checkbox=true status_label=true install_button_label=Install_Everything already_installed_label=Everything_is_already_installed auto_enable={} installed={} install_button_visible={} already_installed_visible={} status={}",
@@ -814,10 +821,22 @@ pub(crate) fn register_interval(
         }
         let next_query = query_for_interval.get();
         let now_ms = search_clock.elapsed().as_millis() as u64;
+        let auto_enable_now = settings_for_interval_geometry
+            .read()
+            .map(|settings| settings.auto_enable_everything)
+            .unwrap_or(false);
+        let auto_enable_previous = last_auto_enable_everything;
+        let auto_enable_turned_on = auto_enable_now && !auto_enable_previous;
+        let auto_enable_turned_off = auto_enable_previous && !auto_enable_now;
+        last_auto_enable_everything = auto_enable_now;
         let query_changed = next_query != last_query;
-        let has_query = !next_query.trim().is_empty();
+        let query_char_len = next_query.trim().chars().count();
+        let has_query = query_char_len > 0;
+        let previous_query;
+        let ms_since_previous_change;
         if query_changed {
-            last_query = next_query.clone();
+            previous_query = std::mem::replace(&mut last_query, next_query.clone());
+            ms_since_previous_change = now_ms.saturating_sub(last_query_change_ms);
             last_query_change_ms = now_ms;
             super::paint_trace::note(
                 "query",
@@ -826,6 +845,12 @@ pub(crate) fn register_interval(
         } else {
             // Settled tick: fire debounced slow providers at most once per
             // query generation; everything else already ran on change.
+            // A fresh show may follow a catalog reload while the query was kept
+            // (clear-query-on-activation is optional): re-ask for it so rows
+            // removed by an uninstaller disappear without editing the text.
+            if show_changed && has_query {
+                application_worker.request(sequence, next_query.clone());
+            }
             if has_query
                 && slow_providers_due(
                     now_ms,
@@ -836,21 +861,7 @@ pub(crate) fn register_interval(
                 )
             {
                 slow_sent_sequence = sequence;
-                // Normally the change tick already asked; this covers a query that
-                // became eligible without changing (Everything auto-enabled while
-                // the text stood still).
-                if everything_sent_sequence != sequence
-                    && auto_enable_everything_for_interval.get()
-                    && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN
-                {
-                    everything_sent_sequence = sequence;
-                    super::paint_trace::note(
-                        "request-everything",
-                        &format!("query={next_query} late=true"),
-                    );
-                    everything_worker.request(sequence, normalize_everything_query(&next_query));
-                }
-                if next_query.trim().len() >= PLUGIN_MIN_QUERY_LEN {
+                if query_char_len >= PLUGIN_MIN_QUERY_LEN {
                     plugin_worker.request(
                         sequence,
                         next_query.clone(),
@@ -860,6 +871,159 @@ pub(crate) fn register_interval(
                         google_alias_for_interval.get(),
                     );
                     native_plugin_worker.request(sequence, next_query.clone());
+                }
+            }
+            // A coalesced burst query dispatches once its quiet window has
+            // passed without another keystroke. Turning the provider off cancels
+            // any deferred dispatch so it never fires while disabled, and avoids
+            // a double send on the same tick as a re-enable catch-up.
+            if !auto_enable_now {
+                pending_everything = None;
+                everything_catch_up_deadline_ms = 0;
+                everything_catch_up_next_ms = 0;
+                // An OFF state must not keep `everything_ready = false` for a
+                // cancelled dispatch that will never get a worker response, nor
+                // keep stale Everything rows that Apply/refresh merges or a
+                // later OFF->ON cycle mistakes for a fresh exact answer.
+                // Idempotent: subsequent OFF ticks skip once fields are clean.
+                let needs_off_cleanup = {
+                    let providers = providers_for_interval.borrow();
+                    !providers.everything.is_empty()
+                        || !providers.everything_ready
+                        || providers.everything_local_exact
+                        || !providers.everything_windows.is_empty()
+                };
+                if auto_enable_turned_off || needs_off_cleanup {
+                    let mut providers = providers_for_interval.borrow_mut();
+                    providers.everything_windows.clear();
+                    if needs_off_cleanup {
+                        providers.everything.clear();
+                        providers.everything_ready = true;
+                        providers.everything_local_exact = false;
+                        providers.pending_publish = true;
+                    }
+                }
+            }
+            let due_everything = if auto_enable_now && !auto_enable_turned_on {
+                pending_everything
+                    .as_ref()
+                    .filter(|pending| now_ms >= pending.due_ms)
+                    .map(|pending| (pending.sequence, pending.norm_query.clone()))
+            } else {
+                None
+            };
+            if let Some((pending_sequence, norm_q)) = due_everything {
+                pending_everything = None;
+                super::paint_trace::note(
+                    "request-everything",
+                    &format!(
+                        "query={norm_q} bytes={} coalesced=true",
+                        norm_q.len()
+                    ),
+                );
+                everything_worker.request(pending_sequence, norm_q);
+            }
+            // Everything can be enabled in Settings while the query on screen
+            // was typed with the provider off (or its answer arrived while off
+            // and was discarded). Catch up unless this generation already holds
+            // a proven-exact Everything answer, and cancel any pending burst.
+            let everything_already_exact = {
+                let providers = providers_for_interval.borrow();
+                providers.everything_ready && providers.everything_local_exact
+            };
+            if auto_enable_turned_on
+                && everything_reenable_needs_request(
+                    auto_enable_now,
+                    auto_enable_previous,
+                    has_query,
+                    query_char_len,
+                    everything_already_exact,
+                )
+            {
+                pending_everything = None;
+                let norm_q = normalize_everything_query(&next_query);
+                let cached = providers_for_interval
+                    .borrow()
+                    .everything_windows
+                    .exact_results(&norm_q);
+                if let Some(rows) = cached {
+                    let mut providers = providers_for_interval.borrow_mut();
+                    providers.everything = rows;
+                    providers.everything_ready = true;
+                    providers.everything_local_exact = true;
+                    providers.pending_publish = true;
+                    super::paint_trace::note(
+                        "everything-window-hit",
+                        &format!("query={norm_q}"),
+                    );
+                    everything_catch_up_deadline_ms = 0;
+                    everything_catch_up_next_ms = 0;
+                } else {
+                    providers_for_interval.borrow_mut().everything_ready = false;
+                    super::paint_trace::note(
+                        "request-everything",
+                        &format!("query={norm_q} bytes={} reenabled=true", norm_q.len()),
+                    );
+                    everything_worker.request(sequence, norm_q);
+                    // Apply starts Everything when it enables the switch; the
+                    // first catch-up can race service startup and come back
+                    // unavailable. Retry for a short bounded window so a
+                    // retained query fills in without another edit.
+                    everything_catch_up_deadline_ms = now_ms + EVERYTHING_CATCH_UP_WINDOW_MS;
+                    everything_catch_up_next_ms = now_ms + EVERYTHING_CATCH_UP_RETRY_MS;
+                }
+            }
+            if !auto_enable_turned_on {
+                let (already_exact, provider_ready) = {
+                    let providers = providers_for_interval.borrow();
+                    (
+                        providers.everything_ready && providers.everything_local_exact,
+                        providers.everything_ready,
+                    )
+                };
+                if already_exact {
+                    everything_catch_up_deadline_ms = 0;
+                    everything_catch_up_next_ms = 0;
+                } else if everything_catch_up_retry_due(
+                    auto_enable_now,
+                    has_query,
+                    query_char_len,
+                    now_ms,
+                    everything_catch_up_deadline_ms,
+                    everything_catch_up_next_ms,
+                    provider_ready,
+                    pending_everything.is_some(),
+                ) {
+                    let norm_q = normalize_everything_query(&next_query);
+                    let cached = providers_for_interval
+                        .borrow()
+                        .everything_windows
+                        .exact_results(&norm_q);
+                    if let Some(rows) = cached {
+                        let mut providers = providers_for_interval.borrow_mut();
+                        providers.everything = rows;
+                        providers.everything_ready = true;
+                        providers.everything_local_exact = true;
+                        providers.pending_publish = true;
+                        super::paint_trace::note(
+                            "everything-window-hit",
+                            &format!("query={norm_q}"),
+                        );
+                        everything_catch_up_deadline_ms = 0;
+                        everything_catch_up_next_ms = 0;
+                    } else {
+                        {
+                            let mut providers = providers_for_interval.borrow_mut();
+                            providers.everything_ready = false;
+                            providers.everything_local_exact = false;
+                        }
+                        everything_catch_up_next_ms = now_ms + EVERYTHING_CATCH_UP_RETRY_MS;
+                        super::paint_trace::note(
+                            "request-everything",
+                            &format!("query={norm_q} bytes={} retry=true", norm_q.len()),
+                        );
+                        everything_worker.request(sequence, norm_q);
+                    }
                 }
             }
             // Late answers were kept back while the user typed: a second publish
@@ -890,7 +1054,11 @@ pub(crate) fn register_interval(
             // commit below still holds while another provider owes rows.
             let probe_gate_opened =
                 providers.path_probe_budget_spent(now_ms) && providers.core_ready();
-            if (query_is_quiet && providers.pending_publish) || probe_gate_opened {
+            if (providers.pending_publish
+                && providers.core_ready()
+                && (query_is_quiet || providers.everything_local_exact))
+                || probe_gate_opened
+            {
                 let priority_ids = priorities_for_interval
                     .get()
                     .into_iter()
@@ -958,21 +1126,11 @@ pub(crate) fn register_interval(
             }
             return;
         }
+        let mut window_hit_status: Option<String> = None;
         history_mode_for_interval.set(false);
         show_results_for_interval.set(has_query);
         sequence = sequence.wrapping_add(1);
         sequence_for_interval.set(sequence);
-        // Ask the file provider about the text the user just typed, in this same
-        // tick. Waiting for a settled tick first put 16-30 ms in front of
-        // Everything's own round trip, which is the whole of the window during
-        // which the panel can only show the previous prefix's rows.
-        if auto_enable_everything_for_interval.get()
-            && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN
-        {
-            everything_sent_sequence = sequence;
-            super::paint_trace::note("request-everything", &format!("query={next_query}"));
-            everything_worker.request(sequence, normalize_everything_query(&next_query));
-        }
         // A typed path is answered by the filesystem itself, not only by the
         // indexer: a volume Everything does not cover still holds real folders. A
         // share is not asked about here - one `stat` on a dead one cannot be
@@ -1003,10 +1161,70 @@ pub(crate) fn register_interval(
         {
             let mut built_in_results = model.results().to_vec();
             normalize_built_in_executable_targets(&mut built_in_results);
-            let everything_expected = auto_enable_everything_for_interval.get()
-                && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN;
+            let everything_expected = auto_enable_now
+                && query_char_len >= EVERYTHING_MIN_QUERY_LEN;
+            if auto_enable_turned_on && everything_expected {
+                // Enabling via Apply can land on the same tick as a query
+                // change; the settled-branch catch-up edge will be consumed
+                // here, so arm the bounded retry window for this dispatch too.
+                everything_catch_up_deadline_ms = now_ms + EVERYTHING_CATCH_UP_WINDOW_MS;
+                everything_catch_up_next_ms = now_ms + EVERYTHING_CATCH_UP_RETRY_MS;
+            }
             let mut providers = providers_for_interval.borrow_mut();
             providers.reset(sequence, built_in_results.clone(), everything_expected);
+            pending_everything = None;
+            if !auto_enable_now {
+                // An OFF transition can land on the same tick as a keystroke;
+                // clear cached windows here too, not only in the settled tick.
+                providers.everything_windows.clear();
+            }
+            if everything_expected {
+                let norm_q = normalize_everything_query(&next_query);
+                if let Some(rows) = providers.everything_windows.exact_results(&norm_q) {
+                    // A plain extension of the previous query with >=16 matches
+                    // in its 1024-row window: Everything's own order certifies
+                    // the exact top-16 without another index scan.
+                    window_hit_status =
+                        Some(format!("{} Everything result(s) from window", rows.len()));
+                    providers.everything = rows;
+                    providers.everything_ready = true;
+                    providers.everything_local_exact = true;
+                    super::paint_trace::note(
+                        "everything-window-hit",
+                        &format!("query={norm_q}"),
+                    );
+                } else if should_defer_everything_dispatch(
+                    &previous_query,
+                    &next_query,
+                    ms_since_previous_change,
+                ) {
+                    // Mid-burst: hold the request on the UI side for one quiet
+                    // window so a burst of keys collapses into one IPC scan
+                    // instead of letting an intermediate query start and make
+                    // the final query queue behind it. Local window hits above
+                    // never defer.
+                    pending_everything = Some(PendingEverythingDispatch {
+                        sequence,
+                        norm_query: norm_q,
+                        due_ms: now_ms.saturating_add(EVERYTHING_BURST_QUIET_MS),
+                    });
+                    super::paint_trace::note(
+                        "defer-everything",
+                        &format!("query={next_query}"),
+                    );
+                } else {
+                    // Plain queries fetch a 1024-row window so the following
+                    // keystroke can often be served locally in ~1 ms; syntax
+                    // queries need only their own 16-row round trip. Outside a
+                    // burst the request still goes out on the keystroke, so
+                    // normal typing pays no debounce or inter-request gap.
+                    super::paint_trace::note(
+                        "request-everything",
+                        &format!("query={norm_q} bytes={}", norm_q.len()),
+                    );
+                    everything_worker.request(sequence, norm_q);
+                }
+            }
             if path_probe_requested {
                 providers.expect_path_probe(now_ms);
             }
@@ -1040,6 +1258,7 @@ pub(crate) fn register_interval(
                 // themselves behind the quiet window.
                 providers.published_query = next_query.clone();
                 providers.published_providers = false;
+                super::shell_icon_cache::shell_icon_worker().begin_result_list();
                 results_for_interval.set(built_in_results);
             }
         }
@@ -1081,6 +1300,9 @@ pub(crate) fn register_interval(
         );
         request_scroll(scroll_request_for_interval);
         if !has_query {
+            // Activation clears the query on hide: drop any cached window so
+            // the next activation starts with fresh Everything rows.
+            providers_for_interval.borrow_mut().everything_windows.clear();
             inline_completion_for_interval.set(String::new());
             status_for_interval.set(String::from("Ready"));
         } else {
@@ -1090,6 +1312,9 @@ pub(crate) fn register_interval(
             // Applications stay immediate so the top row answers within a
             // single tick; slow providers follow through the debounced path.
             application_worker.request(sequence, next_query.clone());
+        }
+        if let Some(status) = window_hit_status.take() {
+            status_for_interval.set(status);
         }
     })
     .on_frame(move |_ctx| {
@@ -1198,6 +1423,45 @@ pub(crate) fn register_interval(
     })
 }
 
+/// Window after enabling Everything during which a retained query retries
+/// while the Everything service finishes starting (Apply spawns it).
+const EVERYTHING_CATCH_UP_WINDOW_MS: u64 = 4_000;
+/// Spacing between catch-up retries while that window is open.
+const EVERYTHING_CATCH_UP_RETRY_MS: u64 = 300;
+/// Quiet window (in ms) a deferred Everything burst must hold before its
+/// request is handed to the worker. 24 ms is one to two 16 ms search ticks.
+const EVERYTHING_BURST_QUIET_MS: u64 = 24;
+/// Query changes arriving closer together than this belong to one burst.
+const EVERYTHING_BURST_KEY_GAP_MS: u64 = 40;
+
+struct PendingEverythingDispatch {
+    sequence: u64,
+    norm_query: String,
+    due_ms: u64,
+}
+
+/// True when an Everything IPC dispatch should wait one quiet window rather
+/// than fire on this keystroke. Once an Everything query starts it cannot be
+/// cancelled: if a burst of keys dispatches its first intermediate state at
+/// t=0, backspaces/keys at t=20 and t=40 can leave the worker picking up an
+/// intermediate query at t=55 and running it to t=110 while the final query
+/// waits behind it. Only changes inside an active burst (a non-first change
+/// within `EVERYTHING_BURST_KEY_GAP_MS`) defer. Lone keystrokes, single
+/// Backspaces after a pause, and normal >=40 ms typing stay immediate: the
+/// worker's single pending slot already collapses superseded dispatches, so
+/// holding a lone deletion would only add the quiet window to its latency.
+/// Window hits are never deferred.
+pub(crate) fn should_defer_everything_dispatch(
+    previous_query: &str,
+    next_query: &str,
+    ms_since_previous_change: u64,
+) -> bool {
+    if previous_query.is_empty() || next_query.is_empty() {
+        return false;
+    }
+    ms_since_previous_change < EVERYTHING_BURST_KEY_GAP_MS
+}
+
 /// Debounce gate for slow providers (Flow-style switchMap): an expensive
 /// search fires only for a query generation that survived settled without
 /// further keystrokes, at most once per generation.
@@ -1211,9 +1475,130 @@ pub(crate) fn slow_providers_due(
     sent_sequence != sequence && now_ms.saturating_sub(last_change_ms) >= debounce_ms
 }
 
+/// True on the tick that switches Everything from disabled to enabled while a
+/// query of at least two characters is already on screen without an exact
+/// Everything answer for the current generation (`everything_already_exact`
+/// is false). Passing `everything_ready` alone was unsound because `reset`
+/// also sets it for generations typed while Everything was disabled.
+pub(crate) fn everything_reenable_needs_request(
+    auto_enable_now: bool,
+    auto_enable_previous: bool,
+    has_query: bool,
+    query_len: usize,
+    everything_already_exact: bool,
+) -> bool {
+    auto_enable_now
+        && !auto_enable_previous
+        && has_query
+        && query_len >= EVERYTHING_MIN_QUERY_LEN
+        && !everything_already_exact
+}
+
+/// True when a catch-up retry should fire during the bounded window after
+/// enabling Everything: the provider is enabled with a qualifying query, no
+/// request is in flight (`provider_ready` is true and no deferred dispatch is
+/// pending), the window is still open and the retry spacing has elapsed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn everything_catch_up_retry_due(
+    auto_enable_now: bool,
+    has_query: bool,
+    query_char_len: usize,
+    now_ms: u64,
+    deadline_ms: u64,
+    next_ms: u64,
+    provider_ready: bool,
+    deferred_pending: bool,
+) -> bool {
+    auto_enable_now
+        && has_query
+        && query_char_len >= EVERYTHING_MIN_QUERY_LEN
+        && now_ms < deadline_ms
+        && now_ms >= next_ms
+        && provider_ready
+        && !deferred_pending
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{slow_providers_due, PairFollow};
+    use super::{
+        everything_catch_up_retry_due, everything_reenable_needs_request,
+        should_defer_everything_dispatch, slow_providers_due, PairFollow,
+    };
+
+    #[test]
+    fn catch_up_retry_is_bounded_and_waits_for_in_flight_requests() {
+        // 300 ms after enabling: retry due once the failed first attempt ended.
+        assert!(everything_catch_up_retry_due(
+            true, true, 4, 300, 4_000, 300, true, false
+        ));
+        // Too early, no in-flight release, deferred dispatch, deadline passed,
+        // disabled, empty/one-char query, or already exact: no retry.
+        assert!(!everything_catch_up_retry_due(
+            true, true, 4, 299, 4_000, 300, true, false
+        ));
+        assert!(!everything_catch_up_retry_due(
+            true, true, 4, 400, 4_000, 300, false, false
+        ));
+        assert!(!everything_catch_up_retry_due(
+            true, true, 4, 400, 4_000, 300, true, true
+        ));
+        assert!(!everything_catch_up_retry_due(
+            true, true, 4, 4_000, 4_000, 300, true, false
+        ));
+        assert!(!everything_catch_up_retry_due(
+            false, true, 4, 400, 4_000, 300, true, false
+        ));
+        assert!(!everything_catch_up_retry_due(
+            true, true, 1, 400, 4_000, 300, true, false
+        ));
+        assert!(!everything_catch_up_retry_due(
+            true, false, 0, 400, 4_000, 300, true, false
+        ));
+    }
+
+    #[test]
+    fn everything_burst_coalescing_spares_first_keys_and_normal_typing() {
+        // First query from an empty field is always immediate.
+        assert!(!should_defer_everything_dispatch("", "re", 5));
+        // Clearing the field is handled synchronously elsewhere.
+        assert!(!should_defer_everything_dispatch("report", "", 5));
+        // Normal typing at >=40 ms inter-key never defers.
+        assert!(!should_defer_everything_dispatch("re", "repo", 80));
+        assert!(!should_defer_everything_dispatch("repo", "repor", 40));
+        // Fast typing bursts defer so the worker never runs an intermediate
+        // query ahead of the settled one. A lone Backspace after a pause does
+        // not: nothing is in flight worth collapsing, and deferring would
+        // only add the quiet window to its latency.
+        assert!(should_defer_everything_dispatch("wi", "win", 13));
+        assert!(should_defer_everything_dispatch("report", "repo", 20));
+        assert!(!should_defer_everything_dispatch("report", "repo", 500));
+    }
+
+    #[test]
+    fn enabling_everything_asks_for_the_query_already_on_screen() {
+        // Not yet answered exactly for this generation -> ask once on re-enable.
+        assert!(everything_reenable_needs_request(
+            true, false, true, 4, false
+        ));
+        // Generation already holds a proven-exact answer -> nothing to catch up.
+        assert!(!everything_reenable_needs_request(
+            true, false, true, 4, true
+        ));
+        // Already enabled, or still disabled: nothing to catch up.
+        assert!(!everything_reenable_needs_request(
+            true, true, true, 4, false
+        ));
+        assert!(!everything_reenable_needs_request(
+            false, false, true, 4, false
+        ));
+        // Empty or one-character query.
+        assert!(!everything_reenable_needs_request(
+            true, false, false, 0, false
+        ));
+        assert!(!everything_reenable_needs_request(
+            true, false, true, 1, false
+        ));
+    }
 
     #[test]
     fn slow_providers_wait_for_settled_generation_once() {

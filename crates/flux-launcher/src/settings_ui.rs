@@ -80,6 +80,8 @@ pub(crate) struct SettingsUi {
     pub(crate) launcher_preview_text: Signal<String>,
     pub(crate) clear_query_on_activation: Signal<bool>,
     pub(crate) prioritize_frequent_files: Signal<bool>,
+    pub(crate) prioritize_frequent_apps: Signal<bool>,
+    pub(crate) remember_query_picks: Signal<bool>,
     pub(crate) start_with_windows: Signal<bool>,
     pub(crate) auto_enable_everything: Signal<bool>,
     pub(crate) update_checks_enabled: Signal<bool>,

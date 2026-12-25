@@ -48,14 +48,82 @@ pub(crate) fn canonical_application_id(target: &str) -> Option<String> {
 /// shell Resolve - measured at about 1.4 ms per shortcut on a real catalog. The
 /// merge runs on every provider commit, so without a cache one keystroke paid
 /// for the same shortcuts several times, on the UI thread. The application
-/// catalog is loaded once per process and never re-scanned, so a cached answer
-/// cannot be staler than the catalog it describes.
+/// catalog is rebuilt when its sources change, so a reload prunes entries whose
+/// shortcut was removed or rewritten instead of paying for every shortcut again.
 const MAX_CANONICAL_KEY_CACHE_ENTRIES: usize = 4096;
 
-fn canonical_key_cache() -> &'static std::sync::Mutex<HashMap<String, Option<String>>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> =
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+#[derive(Clone)]
+struct CachedCanonicalKey {
+    stamp: Option<FileStamp>,
+    value: Option<String>,
+}
+
+fn canonical_key_cache() -> &'static std::sync::Mutex<HashMap<String, CachedCanonicalKey>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, CachedCanonicalKey>>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn shortcut_file_stamp(target: &str) -> Option<FileStamp> {
+    // Only `.lnk` resolution reads the shortcut file; `.url` and other targets
+    // normalize to their path and cannot go stale when the file is rewritten.
+    if !is_shortcut_path(target) {
+        return None;
+    }
+    let metadata = std::fs::metadata(target).ok()?;
+    Some(FileStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    })
+}
+
+/// Drops cached shortcut resolutions whose file disappeared or changed, so a
+/// catalog rebuild resolves the new target instead of reusing the old one.
+/// File metadata is read outside the cache lock: the UI thread resolves
+/// targets through the same cache on every provider commit.
+pub(crate) fn prune_canonical_key_cache() {
+    let snapshot: Vec<(String, Option<FileStamp>)> = {
+        let Ok(cache) = canonical_key_cache().lock() else {
+            return;
+        };
+        cache
+            .iter()
+            .filter(|(target, _)| is_shortcut_path(target))
+            .map(|(target, cached)| (target.clone(), cached.stamp))
+            .collect()
+    };
+    let stale: Vec<(String, Option<FileStamp>)> = snapshot
+        .into_iter()
+        .filter(|(target, stamp)| shortcut_file_stamp(target) != *stamp)
+        .collect();
+    if stale.is_empty() {
+        return;
+    }
+    let Ok(mut cache) = canonical_key_cache().lock() else {
+        return;
+    };
+    for (target, stamp) in stale {
+        if cache
+            .get(&target)
+            .is_some_and(|cached| cached.stamp == stamp)
+        {
+            cache.remove(&target);
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+fn canonical_key_is_cached(target: &str) -> bool {
+    canonical_key_cache()
+        .lock()
+        .map(|cache| cache.contains_key(target))
+        .unwrap_or(false)
 }
 
 pub(crate) fn canonical_target_key(target: &str) -> Option<String> {
@@ -65,15 +133,22 @@ pub(crate) fn canonical_target_key(target: &str) -> Option<String> {
     }
     if let Ok(cache) = canonical_key_cache().lock() {
         if let Some(cached) = cache.get(target) {
-            return cached.clone();
+            return cached.value.clone();
         }
     }
+    let stamp = shortcut_file_stamp(target);
     let computed = compute_canonical_target_key(target);
     if let Ok(mut cache) = canonical_key_cache().lock() {
         if cache.len() >= MAX_CANONICAL_KEY_CACHE_ENTRIES {
             cache.clear();
         }
-        cache.insert(target.to_owned(), computed.clone());
+        cache.insert(
+            target.to_owned(),
+            CachedCanonicalKey {
+                stamp,
+                value: computed.clone(),
+            },
+        );
     }
     computed
 }
@@ -373,6 +448,40 @@ mod tests {
         assert!(id.starts_with("application:target:"));
 
         std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pruning_drops_deleted_shortcuts_from_the_canonical_cache() {
+        let directory =
+            std::env::temp_dir().join(format!("flux-identity-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let shortcut = directory.join("Prune Probe.lnk");
+        std::fs::write(&shortcut, b"fixture").unwrap();
+        let shortcut_target = shortcut.to_string_lossy().into_owned();
+        let modified = directory.join("Modify Probe.lnk");
+        std::fs::write(&modified, b"fixture").unwrap();
+        let modified_target = modified.to_string_lossy().into_owned();
+        let plain = directory.join("Prune Probe.exe");
+        std::fs::write(&plain, b"fixture").unwrap();
+        let plain_target = plain.to_string_lossy().into_owned();
+
+        let _ = canonical_target_key(&shortcut_target);
+        let _ = canonical_target_key(&modified_target);
+        let _ = canonical_target_key(&plain_target);
+        assert!(canonical_key_is_cached(&shortcut_target));
+        assert!(canonical_key_is_cached(&modified_target));
+        assert!(canonical_key_is_cached(&plain_target));
+
+        std::fs::remove_file(&shortcut).unwrap();
+        std::fs::write(&modified, b"fixture with a longer rewritten body").unwrap();
+        std::fs::remove_file(&plain).unwrap();
+        prune_canonical_key_cache();
+
+        assert!(!canonical_key_is_cached(&shortcut_target));
+        assert!(!canonical_key_is_cached(&modified_target));
+        assert!(canonical_key_is_cached(&plain_target));
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

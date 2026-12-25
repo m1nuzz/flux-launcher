@@ -135,6 +135,11 @@ pub(crate) fn is_executable_target(target: &str) -> bool {
         )
 }
 
+/// Registry subkey holding the App Paths entries under HKCU and HKLM. The
+/// watcher and the scanner must read the same key.
+#[cfg(windows)]
+pub(crate) const APP_PATHS_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths";
+
 #[cfg(windows)]
 pub(crate) fn start_menu_roots() -> Vec<PathBuf> {
     let mut roots = Vec::with_capacity(2);
@@ -215,7 +220,7 @@ fn application_result(path: PathBuf, source: &str) -> Option<SearchResult> {
 
 #[cfg(windows)]
 pub(crate) fn collect_app_paths(candidates: &mut Vec<SearchResult>) {
-    use windows::core::{w, PCWSTR, PWSTR};
+    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
@@ -318,17 +323,13 @@ pub(crate) fn collect_app_paths(candidates: &mut Vec<SearchResult>) {
         Some((title, target))
     }
 
+    let subkey: Vec<u16> = APP_PATHS_SUBKEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe {
-        collect_root(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths"),
-            candidates,
-        );
-        collect_root(
-            HKEY_LOCAL_MACHINE,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths"),
-            candidates,
-        );
+        collect_root(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), candidates);
+        collect_root(HKEY_LOCAL_MACHINE, PCWSTR(subkey.as_ptr()), candidates);
     }
 }
 

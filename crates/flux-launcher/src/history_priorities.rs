@@ -115,7 +115,10 @@ pub(crate) fn update_file_pick_on_open(
     history_mode: bool,
     baseline: Option<&PublishedFileBaseline>,
 ) -> bool {
-    if history_mode || settings.prioritize_frequent_files {
+    // Picks are recorded regardless of the ranking switches (the ordering
+    // effect is gated at read time by `remember_query_picks`); only
+    // history recall keeps writes off.
+    if history_mode {
         return false;
     }
     if !matches!(result.kind, ResultKind::File) {
@@ -346,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn file_pick_skips_pinned_non_files_bad_queries_and_on_mode() {
+    fn file_pick_skips_pinned_non_files_bad_queries_and_history_mode() {
         let mut settings = Settings::default();
         settings.remember_file_pick(
             "report",
@@ -419,18 +422,17 @@ mod tests {
             Some(&base)
         ));
 
+        // Picks are written regardless of the files ranking switch now:
+        // opening the newest file still self-heals the stale pick away.
         settings.prioritize_frequent_files = true;
-        assert!(!update_file_pick_on_open(
+        assert!(update_file_pick_on_open(
             &mut settings,
             "report",
             &newest,
             false,
             Some(&base)
         ));
-        assert_eq!(
-            settings.file_pick_for("report").unwrap().id,
-            r"file:C:\Reports\keep.txt"
-        );
+        assert!(settings.file_pick_for("report").is_none());
     }
 
     #[test]

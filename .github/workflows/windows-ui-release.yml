@@ -186,36 +186,44 @@ jobs:
             -WorkDirectory ./artifacts/windows-ui-release/update-smoke `
             -CurrentVersion "${{ inputs.release_tag }}"
 
+      - name: Upload packaged release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: flux-launcher-windows-ui-release-package
+          path: |
+            ./artifacts/windows-ui-release/package/FluxLauncher-Setup.exe
+            ./artifacts/windows-ui-release/package/FluxLauncher-Portable.exe
+          if-no-files-found: error
+
       - name: Publish user-facing UI release
         if: inputs.publish_release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ inputs.release_tag }}
+          target_commitish: ${{ github.sha }}
           name: Flux Launcher ${{ inputs.release_tag }}
           prerelease: ${{ inputs.release_channel == 'beta' }}
           make_latest: ${{ inputs.release_channel == 'stable' }}
           generate_release_notes: false
           body: |
-            Flux Launcher Windows 11 x64 release.
+            Flux Launcher ${{ inputs.release_tag }} (${{ inputs.release_channel }}).
 
-            This is a beta build for manual testing. It is not a stable release and is not intended for WinGet or normal automatic updates.
+            ${{ inputs.release_channel == 'beta' && 'This is a beta build for manual testing. Stable automatic updates ignore prereleases; betas are not submitted to WinGet.' || 'Stable build for normal automatic updates and WinGet distribution.' }}
 
-            ## What's changed
+            ## Downloads
 
-            - Moved all Everything settings to the Plugins tab, including the auto-enable option, an `Install Everything` action when Everything is missing, and an already-installed status when it is detected.
-            - Fixed the first-run Everything prompt so it opens at a visible full size instead of the compact `420x56` launcher strip.
-            - A `Not now` decision is persisted in settings. Flux will not automatically show the installation prompt again on later launches.
-            - Updated the Everything prompt to use the current transparent Acrylic/glass path without the legacy panel fill or modal scrim, and added extra bottom spacing below the action buttons.
-            - Preserved the existing Everything detection, IPC search, background startup guard, winget install action, native Windows UI, global hotkey, single-instance, native Flow plugin, calculator, icon, installer, updater, and uninstall behavior.
+            - Installer (Windows 11 x64): `FluxLauncher-Setup.exe`, attached to this release.
+            - Portable executable: `FluxLauncher-Portable.exe`, attached to this release.
 
-            ## Validation
+            ## What changed, validation, and known limitations
 
-            - Dedicated Windows smoke verifies real prompt content and controls, `440x242` geometry, transparent style markers, safe `Not now` dismissal, persisted refusal, and a second launch with no prompt and a compact `420x56` window.
-            - The same smoke verifies that Everything is not launched or duplicated during the missing-install scenario.
-            - The release workflow runs the full Windows build, native tests, plugin pipe smoke, icon smoke, single-instance/Everything smoke, UI/lifecycle smoke, installer/uninstall smoke, and updater smoke before publishing.
-            - The release includes only the user-facing installer and portable executable. CI screenshots, DWM diagnostics, smoke logs, and test fixtures remain workflow artifacts.
+            Release-specific notes must be written or manually corrected before delivery, stating what changed, what was tested, and known limitations.
 
-            Stable releases are intended for normal automatic updates and WinGet distribution; this beta is for manual testing only.
+            ## Verification
+
+            1. Install the setup executable or run the portable build on Windows 11 x64.
+            2. Verify Alt+Space activation, search focus, Everything status, result-row icons, and tray-resident startup.
+            3. For stable releases, verify automatic updates and installer/uninstall behavior.
           files: |
             ./artifacts/windows-ui-release/package/FluxLauncher-Setup.exe
             ./artifacts/windows-ui-release/package/FluxLauncher-Portable.exe

@@ -222,10 +222,9 @@ pub(crate) fn spawn_everything_pipeline(
     providers: Rc<RefCell<ProviderResults>>,
     priorities: Signal<Vec<PriorityEntry>>,
     history_mode: Signal<bool>,
-    auto_enable_everything: Signal<bool>,
     everything_installed: Signal<bool>,
     everything_status: Signal<String>,
-    settings_auto_enable: bool,
+    shared_settings: Arc<RwLock<Settings>>,
 ) -> EverythingWorker {
     let query_for_everything = query;
     let results_for_everything = results;
@@ -238,7 +237,11 @@ pub(crate) fn spawn_everything_pipeline(
     let providers_for_everything = Rc::clone(&providers);
     let priorities_for_everything = priorities;
     let history_mode_for_everything = history_mode;
-    let auto_enable_everything_for_response = auto_enable_everything;
+    let settings_for_everything_response = Arc::clone(&shared_settings);
+    let settings_auto_enable = shared_settings
+        .read()
+        .map(|settings| settings.auto_enable_everything)
+        .unwrap_or(false);
     let everything_installed_for_response = everything_installed;
     let everything_status_for_response = everything_status;
     let everything_sender = app.channel::<EverythingResponse>(move |_, response| {
@@ -246,61 +249,118 @@ pub(crate) fn spawn_everything_pipeline(
             "response-everything",
             &format!("query={} seq={}", response.query, response.sequence),
         );
-        if !auto_enable_everything_for_response.get() {
-            everything_status_for_response.set(String::from(
-                "Everything auto-enable is disabled in Flux settings",
-            ));
+        let current_seq = sequence_for_everything.get();
+        let current_query = query_for_everything.get();
+        let current_norm = normalize_everything_query(&current_query);
+        let commit_core_if_ready = |providers: &mut ProviderResults| {
+            if providers.core_ready() {
+                let priorities = priorities_for_everything
+                    .get()
+                    .iter()
+                    .map(|entry| entry.id.clone())
+                    .collect::<Vec<_>>();
+                commit_provider_results(
+                    providers,
+                    &current_query,
+                    &priorities,
+                    selected_id_for_everything,
+                    selected_index_for_everything,
+                    selection_touched_for_everything,
+                    results_for_everything,
+                    history_mode_for_everything,
+                    Publish::DeferWhileTyping,
+                );
+            } else {
+                providers.pending_publish = true;
+            }
+        };
+        // Runtime gates follow the applied setting, not the Settings draft
+        // signal: a switch click only becomes active after Apply persists it
+        // (and starts the service when enabling).
+        let auto_enable_now = settings_for_everything_response
+            .read()
+            .map(|settings| settings.auto_enable_everything)
+            .unwrap_or(false);
+        if !auto_enable_now {
+            if response.sequence == current_seq && response.query == current_norm {
+                let mut providers = providers_for_everything.borrow_mut();
+                if providers.sequence == current_seq {
+                    // The provider is off, so an in-flight answer can no longer
+                    // be shown; release the generation rather than holding
+                    // `core_ready()` until the next keystroke.
+                    providers.everything_ready = true;
+                    commit_core_if_ready(&mut providers);
+                }
+                // A stale reply from before Apply OFF must not overwrite the
+                // status text for the current generation.
+                everything_status_for_response.set(String::from(
+                    "Everything auto-enable is disabled in Flux settings",
+                ));
+            }
             return;
         }
-        if response.sequence != sequence_for_everything.get()
-            || response.query != normalize_everything_query(&query_for_everything.get())
-        {
+        if !response.available {
+            if response.sequence != current_seq || response.query != current_norm {
+                return;
+            }
+            let mut providers = providers_for_everything.borrow_mut();
+            if providers.sequence != response.sequence {
+                return;
+            }
+            providers.everything_ready = true;
+            providers.everything_local_exact = false;
+            // Cached windows from before an IPC failure/service restart must
+            // not certify later queries on stale index contents.
+            providers.everything_windows.clear();
+            if everything_installed_for_response.get() {
+                everything_status_for_response.set(String::from(
+                    "Everything is installed but its local IPC is unavailable",
+                ));
+            } else {
+                everything_status_for_response.set(String::from(
+                    "Everything is not installed. Install it with winget to enable file search.",
+                ));
+            }
+            // Failure still ends Everything's hold on `core_ready()`: commit or
+            // queue the partial snapshot so the panel never strands on old rows.
+            commit_core_if_ready(&mut providers);
+            status_for_everything.set(response.status);
             return;
         }
         let mut providers = providers_for_everything.borrow_mut();
-        if providers.sequence != response.sequence {
+        // Cache this query's trailing window even if a newer keystroke has
+        // already superseded it: that next query may be a plain extension and
+        // can be answered from this window in ~1 ms. Skip if the user has since
+        // cleared the field (which intentionally cleared the cache).
+        let has_window = response.window.is_some();
+        if !current_query.trim().is_empty() {
+            if let Some(window) = response.window {
+                providers.everything_windows.insert(window);
+            }
+        }
+        if providers.sequence != current_seq
+            || response.sequence != current_seq
+            || response.query != current_norm
+        {
             return;
         }
+
+        everything_installed_for_response.set(true);
+        everything_status_for_response.set(String::from("Everything IPC is available"));
+        providers.everything = response.results;
         providers.everything_ready = true;
-        if response.available {
-            everything_installed_for_response.set(true);
-            everything_status_for_response.set(String::from("Everything IPC is available"));
-            providers.everything = response.results;
-        } else if everything_installed_for_response.get() {
-            everything_status_for_response.set(String::from(
-                "Everything is installed but its local IPC is unavailable",
-            ));
-        } else {
-            everything_status_for_response.set(String::from(
-                "Everything is not installed. Install it with winget to enable file search.",
-            ));
-        }
-        if providers.core_ready() {
-            super::paint_trace::note(
-                "commit-everything",
-                &format!(
-                    "query={} rows={}",
-                    query_for_everything.get(),
-                    providers.built_in.len() + providers.applications.len()
-                ),
-            );
-            let priorities = priorities_for_everything
-                .get()
-                .iter()
-                .map(|entry| entry.id.clone())
-                .collect::<Vec<_>>();
-            commit_provider_results(
-                &mut providers,
-                &query_for_everything.get(),
-                &priorities,
-                selected_id_for_everything,
-                selected_index_for_everything,
-                selection_touched_for_everything,
-                results_for_everything,
-                history_mode_for_everything,
-                Publish::DeferWhileTyping,
-            );
-        }
+        providers.everything_local_exact = true;
+
+        super::paint_trace::note(
+            "commit-everything",
+            &format!(
+                "query={} rows={} window={}",
+                current_query,
+                providers.everything.len(),
+                has_window
+            ),
+        );
+        commit_core_if_ready(&mut providers);
         status_for_everything.set(response.status);
     });
     let worker = EverythingWorker::spawn(everything_sender);

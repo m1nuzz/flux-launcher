@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
+use std::time::Duration;
 
 use flux_core::{
     candidate_keys, now_unix, rank_results_with_context, CandidateKeys, PreparedQuery,
@@ -17,6 +19,12 @@ pub(crate) use super::app_identity::{
 pub(crate) const MAX_APPLICATION_RESULTS: usize = 16;
 pub(crate) const MAX_CATALOG_ENTRIES: usize = 4096;
 pub(crate) const MAX_SCAN_DEPTH: usize = 8;
+
+/// A burst of installer changes arrives as several filesystem notifications;
+/// waiting briefly before rebuilding keeps one uninstall from scanning the
+/// Start Menu several times. A pending query skips the wait.
+const CATALOG_RELOAD_DEBOUNCE_MS: u64 = 150;
+const CATALOG_RELOAD_POLL_MS: u64 = 15;
 
 #[derive(Clone, Debug)]
 pub struct ApplicationResponse {
@@ -80,6 +88,8 @@ struct ApplicationCatalog {
 pub struct ApplicationWorker {
     latest: Arc<Mutex<Option<ApplicationRequest>>>,
     wake: mpsc::SyncSender<()>,
+    dirty: Arc<AtomicBool>,
+    watch_broken: Arc<AtomicBool>,
 }
 
 impl ApplicationWorker {
@@ -91,6 +101,29 @@ impl ApplicationWorker {
         let latest = Arc::new(Mutex::new(None::<ApplicationRequest>));
         let latest_for_worker = Arc::clone(&latest);
         let (wake, receiver) = mpsc::sync_channel::<()>(1);
+        let catalog_dirty = Arc::new(AtomicBool::new(false));
+        let watch_broken = Arc::new(AtomicBool::new(false));
+        let dirty_for_watcher = Arc::clone(&catalog_dirty);
+        let wake_for_watcher = wake.clone();
+        let dirty_for_broken = Arc::clone(&catalog_dirty);
+        let broken_for_watcher = Arc::clone(&watch_broken);
+        let wake_for_broken = wake.clone();
+        // Watch before the first load so a change during startup still marks
+        // the catalog dirty and triggers a rebuild.
+        super::app_watch::watch_application_sources(
+            move || {
+                dirty_for_watcher.store(true, Ordering::Release);
+                let _ = wake_for_watcher.try_send(());
+            },
+            move || {
+                // A watcher that cannot continue falls back to rebuilding the
+                // catalog on each query instead of going silently stale.
+                broken_for_watcher.store(true, Ordering::Release);
+                dirty_for_broken.store(true, Ordering::Release);
+                let _ = wake_for_broken.try_send(());
+            },
+        );
+        let dirty_for_worker = Arc::clone(&catalog_dirty);
         thread::Builder::new()
             .name(String::from("flux-applications"))
             .spawn(move || {
@@ -101,57 +134,122 @@ impl ApplicationWorker {
                 super::shell_icon_cache::warm_shell_icons(
                     catalog.icon_targets_in_order(&preferred_ids),
                 );
-                while receiver.recv().is_ok() {
-                    let Some(request) = latest_for_worker
-                        .lock()
-                        .ok()
-                        .and_then(|mut slot| slot.take())
-                    else {
-                        continue;
-                    };
-                    let results = if let Ok(guard) = settings.read() {
-                        let priorities = guard
-                            .priority_entries
-                            .iter()
-                            .flat_map(|entry| {
-                                let mut ids = vec![entry.id.clone()];
-                                if let Some(canonical_id) = canonical_application_id(&entry.target)
-                                {
-                                    ids.push(canonical_id);
-                                }
-                                ids
-                            })
-                            .collect::<Vec<_>>();
-                        let context = RankingContext {
-                            priorities: &priorities,
-                            launch_counts: Some(&guard.launch_counts),
-                            history_selections: Some(&guard.history_selections),
-                            file_picks: Some(&guard.query_file_picks),
-                            prioritize_frequent_files: guard.prioritize_frequent_files,
-                            now_unix: now_unix(),
-                        };
-                        catalog.search_with_context(&request.query, &context)
-                    } else {
-                        catalog.search(&request.query)
-                    };
-                    let status = format!("{} application result(s)", results.len());
-                    let _ = output.send(ApplicationResponse {
-                        sequence: request.sequence,
-                        query: request.query,
-                        results,
-                        status,
-                    });
-                }
+                application_worker_loop(
+                    receiver,
+                    latest_for_worker,
+                    dirty_for_worker,
+                    catalog,
+                    || {
+                        super::app_identity::prune_canonical_key_cache();
+                        ApplicationCatalog::load()
+                    },
+                    settings,
+                    |response| {
+                        let _ = output.send(response);
+                    },
+                );
             })
             .expect("failed to create application catalog worker thread");
-        Self { latest, wake }
+        Self {
+            latest,
+            wake,
+            dirty: catalog_dirty,
+            watch_broken,
+        }
     }
 
     pub fn request(&self, sequence: u64, query: String) {
         if let Ok(mut latest) = self.latest.lock() {
             *latest = Some(ApplicationRequest { sequence, query });
+            if self.watch_broken.load(Ordering::Acquire) {
+                self.dirty.store(true, Ordering::Release);
+            }
             let _ = self.wake.try_send(());
         }
+    }
+}
+
+/// Serves application queries and rebuilds the catalog when a source watcher
+/// reports a change, so an uninstaller that removes a Start Menu shortcut is
+/// reflected without restarting the launcher.
+fn application_worker_loop(
+    receiver: mpsc::Receiver<()>,
+    latest: Arc<Mutex<Option<ApplicationRequest>>>,
+    dirty: Arc<AtomicBool>,
+    mut catalog: ApplicationCatalog,
+    mut reload_catalog: impl FnMut() -> ApplicationCatalog,
+    settings: Arc<RwLock<Settings>>,
+    mut respond: impl FnMut(ApplicationResponse),
+) {
+    let mut last_request: Option<ApplicationRequest> = None;
+    while receiver.recv().is_ok() {
+        let mut reloaded = false;
+        if dirty.load(Ordering::Acquire) {
+            // Coalesce a burst of filesystem events, but never hold a pending
+            // query behind the debounce.
+            let mut waited = 0_u64;
+            while waited < CATALOG_RELOAD_DEBOUNCE_MS
+                && latest.lock().map(|slot| slot.is_none()).unwrap_or(true)
+            {
+                thread::sleep(Duration::from_millis(CATALOG_RELOAD_POLL_MS));
+                waited += CATALOG_RELOAD_POLL_MS;
+            }
+            dirty.store(false, Ordering::Release);
+            catalog = reload_catalog();
+            reloaded = true;
+        }
+        if let Some(request) = latest.lock().ok().and_then(|mut slot| slot.take()) {
+            respond(search_application_request(&catalog, &settings, &request));
+            last_request = Some(request);
+        } else if reloaded {
+            // The catalog changed while the panel kept its query: answer the
+            // last request again so rows removed by an uninstaller disappear
+            // without waiting for an edit or a re-show. The response pipeline
+            // drops this replay if the query moved on meanwhile.
+            if let Some(request) = last_request.as_ref() {
+                respond(search_application_request(&catalog, &settings, request));
+            }
+        }
+    }
+}
+
+fn search_application_request(
+    catalog: &ApplicationCatalog,
+    settings: &RwLock<Settings>,
+    request: &ApplicationRequest,
+) -> ApplicationResponse {
+    let results = if let Ok(guard) = settings.read() {
+        let priorities = guard
+            .priority_entries
+            .iter()
+            .flat_map(|entry| {
+                let mut ids = vec![entry.id.clone()];
+                if let Some(canonical_id) = canonical_application_id(&entry.target) {
+                    ids.push(canonical_id);
+                }
+                ids
+            })
+            .collect::<Vec<_>>();
+        let context = RankingContext {
+            priorities: &priorities,
+            launch_counts: Some(&guard.launch_counts),
+            history_selections: Some(&guard.history_selections),
+            file_picks: Some(&guard.query_file_picks),
+            prioritize_frequent_files: guard.prioritize_frequent_files,
+            prioritize_frequent_apps: guard.prioritize_frequent_apps,
+            remember_query_picks: guard.remember_query_picks,
+            now_unix: now_unix(),
+        };
+        catalog.search_with_context(&request.query, &context)
+    } else {
+        catalog.search(&request.query)
+    };
+    let status = format!("{} application result(s)", results.len());
+    ApplicationResponse {
+        sequence: request.sequence,
+        query: request.query.clone(),
+        results,
+        status,
     }
 }
 
@@ -167,6 +265,21 @@ impl ApplicationCatalog {
             super::app_scan::collect_app_paths(&mut candidates);
         }
 
+        Self::from_candidates(candidates)
+    }
+
+    /// Builds a catalog from explicit Start Menu roots, so tests can exercise
+    /// a reload against a temporary tree without touching the real Start Menu.
+    #[cfg(all(test, windows))]
+    fn load_from_roots(roots: &[std::path::PathBuf]) -> Self {
+        let mut candidates = Vec::<SearchResult>::new();
+        for root in roots {
+            super::app_scan::collect_files(root, 0, &mut candidates);
+        }
+        Self::from_candidates(candidates)
+    }
+
+    fn from_candidates(candidates: Vec<SearchResult>) -> Self {
         let mut entries = super::app_identity::merge_catalog_candidates(candidates);
         entries.sort_by_key(|result| result.title.to_ascii_lowercase());
         entries.truncate(MAX_CATALOG_ENTRIES);
@@ -433,6 +546,119 @@ mod tests {
         assert!(results.iter().any(|result| result.title == "Grok"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn catalog_reload_drops_a_removed_start_menu_shortcut() {
+        let directory =
+            std::env::temp_dir().join(format!("flux-applications-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let shortcut = directory.join("Reload Game.lnk");
+        std::fs::write(&shortcut, b"fixture").unwrap();
+        let roots = vec![directory.clone()];
+
+        let catalog = ApplicationCatalog::load_from_roots(&roots);
+        assert!(catalog
+            .search("reload game")
+            .iter()
+            .any(|row| row.title == "Reload Game"));
+
+        std::fs::remove_file(&shortcut).unwrap();
+        let reloaded = ApplicationCatalog::load_from_roots(&roots);
+        assert!(reloaded.search("reload game").is_empty());
+
+        let replacement = directory.join("Fresh Game.lnk");
+        std::fs::write(&replacement, b"fixture").unwrap();
+        let refreshed = ApplicationCatalog::load_from_roots(&roots);
+        assert!(refreshed
+            .search("fresh game")
+            .iter()
+            .any(|row| row.title == "Fresh Game"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_reloads_the_catalog_when_a_watcher_marks_it_dirty() {
+        let directory = std::env::temp_dir().join(format!(
+            "flux-applications-worker-reload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let shortcut = directory.join("Worker Reload Game.lnk");
+        std::fs::write(&shortcut, b"fixture").unwrap();
+        let roots = vec![directory.clone()];
+        let initial = ApplicationCatalog::load_from_roots(&roots);
+        assert!(!initial.search("worker reload").is_empty());
+
+        let (wake, receiver) = mpsc::sync_channel::<()>(1);
+        let latest = Arc::new(Mutex::new(None::<ApplicationRequest>));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let (responses, response_receiver) = mpsc::channel::<ApplicationResponse>();
+        let latest_for_worker = Arc::clone(&latest);
+        let dirty_for_worker = Arc::clone(&dirty);
+        let roots_for_worker = roots.clone();
+        let worker = thread::spawn(move || {
+            application_worker_loop(
+                receiver,
+                latest_for_worker,
+                dirty_for_worker,
+                initial,
+                || ApplicationCatalog::load_from_roots(&roots_for_worker),
+                Arc::new(RwLock::new(Settings::default())),
+                move |response| {
+                    let _ = responses.send(response);
+                },
+            );
+        });
+
+        latest.lock().unwrap().replace(ApplicationRequest {
+            sequence: 1,
+            query: String::from("worker reload"),
+        });
+        let _ = wake.try_send(());
+        let first = response_receiver
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker answered the first query");
+        assert_eq!(first.sequence, 1);
+        assert!(first
+            .results
+            .iter()
+            .any(|row| row.title == "Worker Reload Game"));
+
+        std::fs::remove_file(&shortcut).unwrap();
+        dirty.store(true, Ordering::Release);
+        let _ = wake.try_send(());
+        // No new query was issued: the worker replays the last query so a
+        // panel that kept its text stops showing the removed row.
+        let replay = response_receiver
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker replayed the last query after the reload");
+        assert_eq!(replay.sequence, 1);
+        assert_eq!(replay.query, "worker reload");
+        assert!(
+            replay.results.is_empty(),
+            "stale rows survived the reload: {:?}",
+            replay.results
+        );
+
+        latest.lock().unwrap().replace(ApplicationRequest {
+            sequence: 2,
+            query: String::from("worker reload"),
+        });
+        let _ = wake.try_send(());
+        let second = response_receiver
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker answered the next query");
+        assert_eq!(second.sequence, 2);
+        assert!(second.results.is_empty());
+
+        drop(wake);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
     #[test]
     fn used_application_outside_the_old_top_sixteen_is_ranked_before_truncation() {
         let entries = (0..20)
@@ -470,6 +696,8 @@ mod tests {
             history_selections: Some(&selections),
             file_picks: Some(&picks),
             prioritize_frequent_files: false,
+            prioritize_frequent_apps: true,
+            remember_query_picks: false,
             now_unix: now,
         };
         let ranked = catalog.search_with_context("tool", &context);
