@@ -51,7 +51,7 @@ For most users, install Flux Launcher with the [latest Windows 11 installer](htt
 You can also install or upgrade Flux with WinGet:
 
 ```powershell
-winget install --id m1nuzz.FluxLauncher --exact
+winget install --id m1nuzz.FluxLauncher
 ```
 
 If you do not want an installer, download the [latest portable build](https://github.com/m1nuzz/flux-launcher/releases/latest/download/FluxLauncher-Portable.exe) and run it directly. Portable mode uses the same startup preference; disable `Start Flux automatically with Windows` in Settings if you do not want it registered.
