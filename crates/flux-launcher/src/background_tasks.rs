@@ -291,10 +291,12 @@ pub(crate) fn spawn_everything_pipeline(
                     providers.everything_ready = true;
                     commit_core_if_ready(&mut providers);
                 }
+                // A stale reply from before Apply OFF must not overwrite the
+                // status text for the current generation.
+                everything_status_for_response.set(String::from(
+                    "Everything auto-enable is disabled in Flux settings",
+                ));
             }
-            everything_status_for_response.set(String::from(
-                "Everything auto-enable is disabled in Flux settings",
-            ));
             return;
         }
         if !response.available {

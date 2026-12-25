@@ -1163,6 +1163,13 @@ pub(crate) fn register_interval(
             normalize_built_in_executable_targets(&mut built_in_results);
             let everything_expected = auto_enable_now
                 && query_char_len >= EVERYTHING_MIN_QUERY_LEN;
+            if auto_enable_turned_on && everything_expected {
+                // Enabling via Apply can land on the same tick as a query
+                // change; the settled-branch catch-up edge will be consumed
+                // here, so arm the bounded retry window for this dispatch too.
+                everything_catch_up_deadline_ms = now_ms + EVERYTHING_CATCH_UP_WINDOW_MS;
+                everything_catch_up_next_ms = now_ms + EVERYTHING_CATCH_UP_RETRY_MS;
+            }
             let mut providers = providers_for_interval.borrow_mut();
             providers.reset(sequence, built_in_results.clone(), everything_expected);
             pending_everything = None;
