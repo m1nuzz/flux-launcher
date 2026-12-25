@@ -264,7 +264,6 @@ pub(crate) fn spawn_everything_pipeline(
                 return;
             }
             providers.everything_ready = true;
-            providers.everything_deferred = false;
             providers.everything_local_exact = false;
             if everything_installed_for_response.get() {
                 everything_status_for_response.set(String::from(
@@ -297,7 +296,6 @@ pub(crate) fn spawn_everything_pipeline(
         everything_status_for_response.set(String::from("Everything IPC is available"));
         providers.everything = response.results;
         providers.everything_ready = true;
-        providers.everything_deferred = false;
         providers.everything_local_exact = true;
 
         super::paint_trace::note(

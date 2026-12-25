@@ -75,20 +75,11 @@ pub(crate) const LAUNCHER_FONT_FAMILY: &str = "Segoe UI Variable";
 /// shave a few milliseconds off typing.
 pub(crate) const SEARCH_INTERVAL: Duration = Duration::from_millis(16);
 // Slow providers (plugins/native) fire for a settled query generation (Flow's
-// SearchDelayTime default is 150ms). The same quiet window also releases a
-// held-back Everything query whose syntax filter has no value yet (see
-// `EVERYTHING_MIN_REQUEST_GAP_MS`). Applications, plain Everything queries and
-// complete syntax queries always stay immediate: measured on an 8.5M item
-// index, a plain query is answered locally from the trailing window and a
-// complete syntax query such as `ext:mp4` costs only its own round trip.
+// SearchDelayTime default is 150ms). Applications and Everything queries always
+// stay immediate: plain literal queries are answered locally from the trailing
+// window, and syntax queries dispatch their own 16-row round trip on the
+// keystroke.
 pub(crate) const SLOW_PROVIDER_DEBOUNCE_MS: u64 = 150;
-/// Minimum spacing before a held-back Everything query (a syntax filter that
-/// ends at its colon with no value yet, e.g. `ext:`, or a bare drive root like
-/// `C:`) may dispatch on a settled tick. Complete queries dispatch immediately
-/// on the keystroke, and plain literal queries use the trailing-window fast
-/// path, so this cooldown only keeps an incomplete match-all scan from burning
-/// CPU while the user is still typing the rest of the token.
-pub(crate) const EVERYTHING_MIN_REQUEST_GAP_MS: u64 = 500;
 // One letter matches a large share of the index, and Everything's date sort is a
 // full sort of every match, so single-character prefixes are not sent at all.
 pub(crate) const EVERYTHING_MIN_QUERY_LEN: usize = 2;

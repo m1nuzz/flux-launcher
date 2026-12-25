@@ -12,7 +12,6 @@ use windui::signal::Signal;
 
 use super::applications::ApplicationWorker;
 use super::everything::EverythingWorker;
-use super::everything_window::is_plain_ascii_query;
 use super::path_probe::{is_remote_path_query, PathProbeWorker};
 use super::plugins::{FlowPluginWorker, NativePluginWorker, PluginAction};
 use super::provider_merge::normalize_built_in_executable_targets;
@@ -25,9 +24,8 @@ use super::shell_icon_cache::{
 };
 use super::theme_text::normalize_everything_query;
 use super::ui_constants::{
-    EVERYTHING_MIN_QUERY_LEN, EVERYTHING_MIN_REQUEST_GAP_MS, ICON_SETTLE_TICKS,
-    PLUGIN_MIN_QUERY_LEN, SEARCH_INTERVAL, SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH,
-    SLOW_PROVIDER_DEBOUNCE_MS, TYPING_QUIET_MS,
+    EVERYTHING_MIN_QUERY_LEN, ICON_SETTLE_TICKS, PLUGIN_MIN_QUERY_LEN, SEARCH_INTERVAL,
+    SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH, SLOW_PROVIDER_DEBOUNCE_MS, TYPING_QUIET_MS,
 };
 use super::update_tasks::{request_update_check, update_check_due};
 use super::visual_preview;
@@ -306,10 +304,9 @@ pub(crate) fn register_interval(
     // they say.
     let search_clock = std::time::Instant::now();
     let mut last_query = String::new();
+    let mut last_auto_enable_everything = auto_enable_everything_for_interval.get();
     let mut last_query_change_ms: u64 = 0;
     let mut slow_sent_sequence: u64 = 0;
-    let mut everything_sent_sequence: u64 = 0;
-    let mut last_everything_request_ms: Option<u64> = None;
     let mut path_probe_sent_sequence: u64 = 0;
     let mut last_fitted_height: i32 = 0;
     let visual_preview_process = visual_preview_slot;
@@ -817,10 +814,12 @@ pub(crate) fn register_interval(
         }
         let next_query = query_for_interval.get();
         let now_ms = search_clock.elapsed().as_millis() as u64;
+        let auto_enable_now = auto_enable_everything_for_interval.get();
+        let auto_enable_previous = last_auto_enable_everything;
+        let auto_enable_turned_on = auto_enable_now && !auto_enable_previous;
+        last_auto_enable_everything = auto_enable_now;
         let query_changed = next_query != last_query;
         let has_query = !next_query.trim().is_empty();
-        let since_last_everything_request_ms =
-            last_everything_request_ms.map(|at| now_ms.saturating_sub(at));
         if query_changed {
             last_query = next_query.clone();
             last_query_change_ms = now_ms;
@@ -859,45 +858,24 @@ pub(crate) fn register_interval(
                     native_plugin_worker.request(sequence, next_query.clone());
                 }
             }
-            // A syntax filter that had no value yet was held back on its change
-            // tick. It lands here once the query is quiet and enough time has
-            // passed since the last dispatch, so the match-all scan is paid at
-            // most once when the user actually stops at the colon. The check
-            // runs on every settled tick until the gap opens without re-firing
-            // plugins (gated by `slow_sent_sequence`).
-            let everything_expected_now = auto_enable_everything_for_interval.get()
-                && next_query.trim().len() >= EVERYTHING_MIN_QUERY_LEN;
-            let everything_local_exact_now =
-                providers_for_interval.borrow().everything_local_exact;
-            if has_query
-                && everything_sent_sequence != sequence
-                && everything_expected_now
-                && !everything_local_exact_now
-                && everything_settled_due(
-                    now_ms,
-                    last_query_change_ms,
-                    since_last_everything_request_ms,
-                    SLOW_PROVIDER_DEBOUNCE_MS,
-                    EVERYTHING_MIN_REQUEST_GAP_MS,
+            // Everything can be enabled in Settings while the query on screen
+            // was typed with the provider off. That generation never asked it,
+            // so ask once on the tick that observes the transition.
+            if auto_enable_turned_on
+                && everything_reenable_needs_request(
+                    auto_enable_now,
+                    auto_enable_previous,
+                    has_query,
+                    next_query.trim().len(),
+                    providers_for_interval.borrow().everything_ready,
                 )
             {
-                everything_sent_sequence = sequence;
-                last_everything_request_ms = Some(now_ms);
-                providers_for_interval.borrow_mut().begin_everything();
+                providers_for_interval.borrow_mut().everything_ready = false;
                 super::paint_trace::note(
                     "request-everything",
-                    &format!("query={next_query} late=true"),
+                    &format!("query={next_query} reenabled=true"),
                 );
                 everything_worker.request(sequence, normalize_everything_query(&next_query));
-            } else if !has_query || !everything_expected_now {
-                // Everything was switched off (or the query cleared) while a
-                // deferred generation stood still: it is no longer owed, so the
-                // snapshot may complete without an answer.
-                let mut providers = providers_for_interval.borrow_mut();
-                if providers.everything_deferred {
-                    providers.everything_deferred = false;
-                    providers.everything_ready = true;
-                }
             }
             // Late answers were kept back while the user typed: a second publish
             // for the same query would rebuild every row again and read as a
@@ -1047,33 +1025,17 @@ pub(crate) fn register_interval(
                         Some(format!("{} Everything result(s) from window", rows.len()));
                     providers.everything = rows;
                     providers.everything_ready = true;
-                    providers.everything_deferred = false;
                     providers.everything_local_exact = true;
-                    everything_sent_sequence = sequence;
                     super::paint_trace::note(
                         "everything-window-hit",
                         &format!("query={norm_q}"),
                     );
-                } else if !is_plain_ascii_query(&norm_q) && everything_query_incomplete(&norm_q) {
-                    // A filter that stops at its colon (`ext:`, `parent:`) has
-                    // no value yet and Everything treats it as a match-all
-                    // scan: hold it until the query pauses instead of paying
-                    // that scan on the way to the next keystroke. A complete
-                    // syntax query (`ext:mp4`, `parent:src`) dispatches at once
-                    // so typing `.mp4` stays as fast as a plain search.
-                    providers.defer_everything();
-                    super::paint_trace::note(
-                        "request-everything-deferred",
-                        &format!("query={next_query}"),
-                    );
                 } else {
                     // Plain queries fetch a 1024-row window so the following
-                    // keystroke can often be served locally in ~1 ms; complete
-                    // syntax queries need only their own 16-row round trip.
-                    // Either way the request goes out on the keystroke.
-                    everything_sent_sequence = sequence;
-                    last_everything_request_ms = Some(now_ms);
-                    providers.begin_everything();
+                    // keystroke can often be served locally in ~1 ms; syntax
+                    // queries need only their own 16-row round trip. Either way
+                    // the request goes out on the keystroke, so no query pays a
+                    // debounce or inter-request gap.
                     super::paint_trace::note("request-everything", &format!("query={next_query}"));
                     everything_worker.request(sequence, norm_q);
                 }
@@ -1288,73 +1250,50 @@ pub(crate) fn slow_providers_due(
     sent_sequence != sequence && now_ms.saturating_sub(last_change_ms) >= debounce_ms
 }
 
-/// True when a normalized syntax query has a filter token that ends at its
-/// colon (`ext:`, `parent:`, `dm:`, or a bare drive root such as `C:`). An
-/// empty filter value turns into a match-all scan in Everything, which is the
-/// expensive case worth holding back until the query pauses; a complete syntax
-/// query must not wait, or typing `.mp4` (`ext:mp4`) would fall behind a plain
-/// query. Any such token counts, so `ext: mp4` is held too, not only a colon
-/// at the very end of the text.
-pub(crate) fn everything_query_incomplete(query: &str) -> bool {
-    query.split_whitespace().any(|token| token.ends_with(':'))
-}
-
-/// True when a settled tick may dispatch Everything for a deferred generation:
-/// the text has stood still for the debounce window and the minimum gap since
-/// the last dispatch has elapsed. `None` means no dispatch has happened yet.
-pub(crate) fn everything_settled_due(
-    now_ms: u64,
-    last_query_change_ms: u64,
-    since_last_request_ms: Option<u64>,
-    debounce_ms: u64,
-    min_request_gap_ms: u64,
+/// True on the tick that switches Everything from disabled to enabled while a
+/// query of at least two characters is already on screen. That generation was
+/// typed without Everything expected, so no request is in flight and the
+/// provider must be asked once without requiring another keystroke.
+pub(crate) fn everything_reenable_needs_request(
+    auto_enable_now: bool,
+    auto_enable_previous: bool,
+    has_query: bool,
+    query_len: usize,
+    everything_ready: bool,
 ) -> bool {
-    now_ms.saturating_sub(last_query_change_ms) >= debounce_ms
-        && !since_last_request_ms.is_some_and(|ms| ms < min_request_gap_ms)
+    auto_enable_now
+        && !auto_enable_previous
+        && has_query
+        && query_len >= EVERYTHING_MIN_QUERY_LEN
+        && everything_ready
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        everything_query_incomplete, everything_settled_due, slow_providers_due, PairFollow,
-    };
+    use super::{everything_reenable_needs_request, slow_providers_due, PairFollow};
 
     #[test]
-    fn incomplete_syntax_filters_are_held_until_they_get_a_value() {
-        // A filter token ending at its colon has no value yet: Everything reads
-        // it as a match-all scan, so it waits for the settled tick. A bare
-        // drive root (`C:`, `path:c:`) is equally broad and is held the same way.
-        assert!(everything_query_incomplete("ext:"));
-        assert!(everything_query_incomplete("parent:"));
-        assert!(everything_query_incomplete("ext:mp4 dm:"));
-        assert!(everything_query_incomplete("ext: mp4"));
-        assert!(everything_query_incomplete("size:  "));
-        assert!(everything_query_incomplete("C:"));
-        assert!(everything_query_incomplete("path:c:"));
-        // A complete filter dispatches immediately, including `.mp4`'s
-        // normalized form and wildcard queries.
-        assert!(!everything_query_incomplete("ext:mp4"));
-        assert!(!everything_query_incomplete("ext:mp4 "));
-        assert!(!everything_query_incomplete("parent:src"));
-        assert!(!everything_query_incomplete("path:c:\\windows"));
-        assert!(!everything_query_incomplete("dm:2026"));
-        assert!(!everything_query_incomplete("*.dll"));
-        assert!(!everything_query_incomplete("\"C:\\Program Files\""));
-        assert!(!everything_query_incomplete(""));
-    }
-
-    #[test]
-    fn everything_settled_request_waits_for_quiet_and_gap() {
-        assert!(!everything_settled_due(1149, 1000, None, 150, 450));
-        assert!(everything_settled_due(1150, 1000, None, 150, 450));
-        // Quiet but still inside the inter-request gap: keep waiting.
-        assert!(!everything_settled_due(1150, 1000, Some(200), 150, 450));
-        assert!(!everything_settled_due(1200, 1000, Some(449), 150, 450));
-        // Gap open at or above the bound: dispatch.
-        assert!(everything_settled_due(1200, 1000, Some(450), 150, 450));
-        assert!(everything_settled_due(1200, 1000, Some(700), 150, 450));
-        // Clock warp saturates rather than underflowing.
-        assert!(!everything_settled_due(100, 5000, None, 150, 450));
+    fn enabling_everything_asks_for_the_query_already_on_screen() {
+        assert!(everything_reenable_needs_request(
+            true, false, true, 4, true
+        ));
+        // Already enabled, or still disabled: nothing to catch up.
+        assert!(!everything_reenable_needs_request(
+            true, true, true, 4, true
+        ));
+        assert!(!everything_reenable_needs_request(
+            false, false, true, 4, true
+        ));
+        // Empty or one-character query, or a request already in flight.
+        assert!(!everything_reenable_needs_request(
+            true, false, false, 0, true
+        ));
+        assert!(!everything_reenable_needs_request(
+            true, false, true, 1, true
+        ));
+        assert!(!everything_reenable_needs_request(
+            true, false, true, 4, false
+        ));
     }
 
     #[test]

@@ -67,12 +67,6 @@ pub(crate) struct ProviderResults {
     pub(crate) path_probe_deadline_ms: u64,
     pub(crate) applications_ready: bool,
     pub(crate) everything_ready: bool,
-    /// Everything is expected for this generation but the tick has not asked it
-    /// yet: the syntax filter still has no value (`ext:`), so the settled tick
-    /// asks once the query pauses. While set, applications may publish without
-    /// waiting for the file provider; `snapshot_is_complete` stays false so the
-    /// shrink hold still protects a longer list on screen.
-    pub(crate) everything_deferred: bool,
     /// Set while the user is actively typing (the tick clears it once the query has
     /// been quiet). A commit that arrives during typing for the query already on
     /// screen is deferred instead of published, so one keystroke never rebuilds the
@@ -138,7 +132,6 @@ impl ProviderResults {
         self.path_probe_deadline_ms = 0;
         self.applications_ready = false;
         self.everything_ready = !everything_expected;
-        self.everything_deferred = false;
         // A reset only happens on a keystroke, and any deferred snapshot belongs
         // to the query that was just replaced.
         self.typing_active = true;
@@ -157,21 +150,6 @@ impl ProviderResults {
     pub(crate) fn answer_path_probe(&mut self, rows: Vec<SearchResult>) {
         self.path_hits = rows;
         self.path_probe_pending = false;
-    }
-
-    /// The tick chose to hold an incomplete syntax filter back until the query
-    /// pauses before asking Everything. The provider is not owed yet, so
-    /// applications may publish without it.
-    pub(crate) fn defer_everything(&mut self) {
-        if !self.everything_ready {
-            self.everything_deferred = true;
-        }
-    }
-
-    /// The settled tick is about to ask Everything: the provider owes an answer
-    /// for this generation again.
-    pub(crate) fn begin_everything(&mut self) {
-        self.everything_deferred = false;
     }
 
     /// True once, when the budget expires: the probe is no longer owed, and the
@@ -198,14 +176,9 @@ impl ProviderResults {
         // and the second one repaints every row under the stable top hit.
         // A confirmed place is as actionable as a built-in command: without this
         // clause a path query would wait the indexer's whole round trip, and the
-        // exact place would never reach the screen at all. A deferred Everything
-        // request is the same case: the file provider has not been asked yet, so
-        // applications must not sit behind a scan that is not running.
-        // `snapshot_is_complete` stays false until the answer lands.
-        self.everything_ready
-            || self.everything_deferred
-            || !self.built_in.is_empty()
-            || !self.path_hits.is_empty()
+        // exact place would never reach the screen at all. `snapshot_is_complete`
+        // stays false until the answer lands.
+        self.everything_ready || !self.built_in.is_empty() || !self.path_hits.is_empty()
     }
 
     /// True when every provider that was asked has answered, so a snapshot can be
@@ -1111,47 +1084,6 @@ mod tests {
         providers.reset(8, Vec::new(), false);
         providers.applications_ready = true;
         assert!(providers.core_ready());
-    }
-
-    #[test]
-    fn deferred_everything_lets_applications_publish_but_keeps_snapshot_incomplete() {
-        let mut providers = ProviderResults::default();
-        providers.reset(9, Vec::new(), true);
-        providers.applications_ready = true;
-        assert!(
-            !providers.core_ready(),
-            "an expected file provider is owed until the tick defers it"
-        );
-
-        providers.defer_everything();
-        assert!(
-            providers.core_ready(),
-            "a burst waits for quiet before asking, so applications may publish"
-        );
-        assert!(
-            !providers.snapshot_is_complete(),
-            "the shrink hold still sees the scan that has not run yet"
-        );
-
-        providers.begin_everything();
-        assert!(
-            !providers.core_ready(),
-            "once the settled tick asks, the file provider is owed again"
-        );
-        providers.everything_ready = true;
-        assert!(providers.core_ready());
-        assert!(providers.snapshot_is_complete());
-
-        // A generation that does not expect Everything must not be marked owed,
-        // and a reset clears any deferral left by the previous generation.
-        providers.reset(10, Vec::new(), false);
-        providers.defer_everything();
-        assert!(!providers.everything_deferred);
-        providers.reset(11, Vec::new(), true);
-        providers.defer_everything();
-        assert!(providers.everything_deferred);
-        providers.reset(12, Vec::new(), true);
-        assert!(!providers.everything_deferred);
     }
 
     #[test]
