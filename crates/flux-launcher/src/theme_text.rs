@@ -330,7 +330,10 @@ pub(crate) fn title_match_flags(title_chars: &[char], query: &str) -> Vec<bool> 
                     character.is_alphanumeric() || matches!(character, '_' | '-' | '.')
                 })
                 .collect();
-            (!chars.is_empty()).then_some(chars)
+            // A term made purely of separators (`foo - bar`'s dash, `..`) has
+            // no search text; keeping it would bold the first matching piece
+            // of punctuation in any title.
+            (chars.iter().any(|character| character.is_alphanumeric())).then_some(chars)
         })
         .collect::<Vec<_>>();
 
@@ -1020,5 +1023,7 @@ mod tests {
         assert_eq!(bold_letters("clip.mp4", "ext:mp4"), "mp4");
         assert_eq!(bold_letters("ChatGPT", "chat"), "Chat");
         assert_eq!(bold_letters("Channels", "ob channels"), "Channels");
+        // A purely-separator token has no search text and must not bold junk.
+        assert_eq!(bold_letters("Archive-2024.zip", "notes - "), "");
     }
 }
