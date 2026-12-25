@@ -873,7 +873,7 @@ pub(crate) fn register_interval(
                 super::paint_trace::note(
                     "request-everything",
                     &format!(
-                        "query={next_query} bytes={} coalesced=true",
+                        "query={norm_q} bytes={} coalesced=true",
                         norm_q.len()
                     ),
                 );
@@ -1298,8 +1298,12 @@ struct PendingEverythingDispatch {
 /// cancelled: if a burst of keys dispatches its first intermediate state at
 /// t=0, backspaces/keys at t=20 and t=40 can leave the worker picking up an
 /// intermediate query at t=55 and running it to t=110 while the final query
-/// waits behind it. Deferring only deletions and sub-40 ms bursts keeps single
-/// keystrokes and normal >=40 ms typing immediate, and never delays window hits.
+/// waits behind it. Only changes inside an active burst (a non-first change
+/// within `EVERYTHING_BURST_KEY_GAP_MS`) defer. Lone keystrokes, single
+/// Backspaces after a pause, and normal >=40 ms typing stay immediate: the
+/// worker's single pending slot already collapses superseded dispatches, so
+/// holding a lone deletion would only add the quiet window to its latency.
+/// Window hits are never deferred.
 pub(crate) fn should_defer_everything_dispatch(
     previous_query: &str,
     next_query: &str,
@@ -1307,9 +1311,6 @@ pub(crate) fn should_defer_everything_dispatch(
 ) -> bool {
     if previous_query.is_empty() || next_query.is_empty() {
         return false;
-    }
-    if next_query.len() < previous_query.len() {
-        return true;
     }
     ms_since_previous_change < EVERYTHING_BURST_KEY_GAP_MS
 }
@@ -1361,11 +1362,13 @@ mod tests {
         // Normal typing at >=40 ms inter-key never defers.
         assert!(!should_defer_everything_dispatch("re", "repo", 80));
         assert!(!should_defer_everything_dispatch("repo", "repor", 40));
-        // Fast typing burst and any backspace defer so the worker never runs
-        // an intermediate query ahead of the settled one.
+        // Fast typing bursts defer so the worker never runs an intermediate
+        // query ahead of the settled one. A lone Backspace after a pause does
+        // not: nothing is in flight worth collapsing, and deferring would
+        // only add the quiet window to its latency.
         assert!(should_defer_everything_dispatch("wi", "win", 13));
         assert!(should_defer_everything_dispatch("report", "repo", 20));
-        assert!(should_defer_everything_dispatch("report", "repo", 500));
+        assert!(!should_defer_everything_dispatch("report", "repo", 500));
     }
 
     #[test]

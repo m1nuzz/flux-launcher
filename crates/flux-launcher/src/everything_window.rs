@@ -21,6 +21,9 @@ const MAX_RESULTS: usize = 16;
 /// separators, colons, and wildcards are Everything syntax (verified against
 /// live IPC: interior `-` and `+` match literally, spaces split terms), so a
 /// plain query's Everything filename match is pure substring containment.
+/// The literal `-`/`+` behavior was validated on Everything 1.4.1.1032; a
+/// bundled Everything upgrade must re-validate it before trusting window
+/// certificates for `+`/`-` queries.
 pub(crate) fn is_plain_ascii_query(query: &str) -> bool {
     if query.len() < MIN_WINDOW_QUERY_LEN || !query.is_ascii() {
         return false;
