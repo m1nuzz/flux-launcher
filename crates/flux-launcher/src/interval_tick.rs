@@ -1036,7 +1036,10 @@ pub(crate) fn register_interval(
                     // queries need only their own 16-row round trip. Either way
                     // the request goes out on the keystroke, so no query pays a
                     // debounce or inter-request gap.
-                    super::paint_trace::note("request-everything", &format!("query={next_query}"));
+                    super::paint_trace::note(
+                        "request-everything",
+                        &format!("query={next_query} bytes={}", norm_q.len()),
+                    );
                     everything_worker.request(sequence, norm_q);
                 }
             }

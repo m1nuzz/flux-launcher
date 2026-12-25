@@ -438,6 +438,21 @@ fn query_everything(
             Some(make_everything_result(&title, &folder))
         })
         .collect::<Vec<_>>();
+    if super::paint_trace::enabled() {
+        // Approximate decoded IPC payload bytes for the trace-driven benchmark.
+        let bytes: usize = list
+            .iter()
+            .map(|item| {
+                let title = item.get_string(RequestFlags::FileName).unwrap_or_default();
+                let folder = item.get_string(RequestFlags::Path).unwrap_or_default();
+                title.len() + folder.len() + 8
+            })
+            .sum();
+        super::paint_trace::note(
+            "ipc-bytes",
+            &format!("query={} rows={} bytes={}", query, results.len(), bytes),
+        );
+    }
     let window = if keep_window {
         let rows = list.iter().map(|item| {
             let title = item.get_string(RequestFlags::FileName).unwrap_or_default();
