@@ -148,8 +148,19 @@ impl Drop for EverythingStarterGuard {
 }
 
 #[cfg(windows)]
+/// Spawn a console helper from the GUI-subsystem launcher without allocating a
+/// console window on screen. `CREATE_NO_WINDOW` (0x08000000) is what keeps a
+/// startup `tasklist` probe from flashing a terminal window for ~1 s.
+#[cfg(windows)]
+fn silent_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = Command::new(program);
+    command.creation_flags(0x0800_0000);
+    command
+}
+
 fn everything_process_running() -> bool {
-    let Ok(output) = Command::new("tasklist")
+    let Ok(output) = silent_command("tasklist")
         .args(["/FI", "IMAGENAME eq Everything.exe", "/FO", "CSV", "/NH"])
         .output()
     else {
@@ -235,7 +246,10 @@ fn installed_executable() -> Option<PathBuf> {
         .into_iter()
         .find(|path| path.is_file())
         .or_else(|| {
-            let output = Command::new("where").arg("Everything.exe").output().ok()?;
+            let output = silent_command("where")
+                .arg("Everything.exe")
+                .output()
+                .ok()?;
             if !output.status.success() {
                 return None;
             }

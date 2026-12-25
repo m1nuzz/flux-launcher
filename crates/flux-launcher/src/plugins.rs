@@ -402,16 +402,24 @@ fn invoke_json_line(
     working_directory: &Path,
     request: &str,
 ) -> Result<String, String> {
-    let mut child = Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .current_dir(working_directory)
         .env("FLOW_VERSION", "Flux Launcher MVP")
         .env("FLOW_PROGRAM_DIRECTORY", working_directory)
         .env("FLOW_APPLICATION_DIRECTORY", working_directory)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| error.to_string())?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // External JSON-RPC plugins are commonly console executables; piped
+        // stdio carries the protocol, and CREATE_NO_WINDOW keeps a terminal
+        // window from flashing on screen for every plugin query.
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
 
     // Keep every fallible setup/read path inside one cleanup scope. Dropping a
     // std::process::Child alone closes its handles but does not terminate it.
