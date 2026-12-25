@@ -515,8 +515,12 @@ pub(crate) fn commit_provider_results(
     if publish == Publish::DeferWhileTyping && providers.plugins_pending {
         // A keyword query is owed its built-in plugin rows; queue this snapshot
         // rather than painting the core half and repainting the whole list when
-        // the plugin answer lands. `Publish::Now` bypasses the gate because the
-        // user acted on the panel and needs the typed query's rows at once.
+        // the plugin answer lands. This intentionally supersedes the
+        // `unseen_head` escape below for keyword queries: one calm publish
+        // outweighs a mid-burst jump that would repaint the list anyway. The
+        // worker is dispatched on the keystroke, so the wait is normally one
+        // round trip; `Publish::Now` bypasses the gate because the user acted
+        // on the panel and needs the typed query's rows at once.
         providers.pending_publish = true;
         super::paint_trace::note("list-owed-plugins", &format!("query={query}"));
         return;

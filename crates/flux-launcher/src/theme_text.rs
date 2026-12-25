@@ -326,7 +326,9 @@ pub(crate) fn title_match_flags(title_chars: &[char], query: &str) -> Vec<bool> 
                 .unwrap_or(token);
             let chars: Vec<char> = body
                 .chars()
-                .filter(|character| character.is_alphanumeric() || *character == '_')
+                .filter(|character| {
+                    character.is_alphanumeric() || matches!(character, '_' | '-' | '.')
+                })
                 .collect();
             (!chars.is_empty()).then_some(chars)
         })
