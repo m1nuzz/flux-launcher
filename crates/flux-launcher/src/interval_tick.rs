@@ -863,11 +863,20 @@ pub(crate) fn register_interval(
                 }
             }
             // A coalesced burst query dispatches once its quiet window has
-            // passed without another keystroke.
-            let due_everything = pending_everything
-                .as_ref()
-                .filter(|pending| now_ms >= pending.due_ms)
-                .map(|pending| (pending.sequence, pending.norm_query.clone()));
+            // passed without another keystroke. Turning the provider off cancels
+            // any deferred dispatch so it never fires while disabled, and avoids
+            // a double send on the same tick as a re-enable catch-up.
+            if !auto_enable_now {
+                pending_everything = None;
+            }
+            let due_everything = if auto_enable_now && !auto_enable_turned_on {
+                pending_everything
+                    .as_ref()
+                    .filter(|pending| now_ms >= pending.due_ms)
+                    .map(|pending| (pending.sequence, pending.norm_query.clone()))
+            } else {
+                None
+            };
             if let Some((pending_sequence, norm_q)) = due_everything {
                 pending_everything = None;
                 super::paint_trace::note(
@@ -880,23 +889,46 @@ pub(crate) fn register_interval(
                 everything_worker.request(pending_sequence, norm_q);
             }
             // Everything can be enabled in Settings while the query on screen
-            // was typed with the provider off. That generation never asked it,
-            // so ask once on the tick that observes the transition.
+            // was typed with the provider off (or its answer arrived while off
+            // and was discarded). Catch up unless this generation already holds
+            // a proven-exact Everything answer, and cancel any pending burst.
+            let everything_already_exact = {
+                let providers = providers_for_interval.borrow();
+                providers.everything_ready && providers.everything_local_exact
+            };
             if auto_enable_turned_on
                 && everything_reenable_needs_request(
                     auto_enable_now,
                     auto_enable_previous,
                     has_query,
                     next_query.trim().len(),
-                    providers_for_interval.borrow().everything_ready,
+                    everything_already_exact,
                 )
             {
-                providers_for_interval.borrow_mut().everything_ready = false;
-                super::paint_trace::note(
-                    "request-everything",
-                    &format!("query={next_query} reenabled=true"),
-                );
-                everything_worker.request(sequence, normalize_everything_query(&next_query));
+                pending_everything = None;
+                let norm_q = normalize_everything_query(&next_query);
+                let cached = providers_for_interval
+                    .borrow()
+                    .everything_windows
+                    .exact_results(&norm_q);
+                if let Some(rows) = cached {
+                    let mut providers = providers_for_interval.borrow_mut();
+                    providers.everything = rows;
+                    providers.everything_ready = true;
+                    providers.everything_local_exact = true;
+                    providers.pending_publish = true;
+                    super::paint_trace::note(
+                        "everything-window-hit",
+                        &format!("query={norm_q}"),
+                    );
+                } else {
+                    providers_for_interval.borrow_mut().everything_ready = false;
+                    super::paint_trace::note(
+                        "request-everything",
+                        &format!("query={norm_q} bytes={} reenabled=true", norm_q.len()),
+                    );
+                    everything_worker.request(sequence, norm_q);
+                }
             }
             // Late answers were kept back while the user typed: a second publish
             // for the same query would rebuild every row again and read as a
@@ -1329,21 +1361,22 @@ pub(crate) fn slow_providers_due(
 }
 
 /// True on the tick that switches Everything from disabled to enabled while a
-/// query of at least two characters is already on screen. That generation was
-/// typed without Everything expected, so no request is in flight and the
-/// provider must be asked once without requiring another keystroke.
+/// query of at least two characters is already on screen without an exact
+/// Everything answer for the current generation (`everything_already_exact`
+/// is false). Passing `everything_ready` alone was unsound because `reset`
+/// also sets it for generations typed while Everything was disabled.
 pub(crate) fn everything_reenable_needs_request(
     auto_enable_now: bool,
     auto_enable_previous: bool,
     has_query: bool,
     query_len: usize,
-    everything_ready: bool,
+    everything_already_exact: bool,
 ) -> bool {
     auto_enable_now
         && !auto_enable_previous
         && has_query
         && query_len >= EVERYTHING_MIN_QUERY_LEN
-        && everything_ready
+        && !everything_already_exact
 }
 
 #[cfg(test)]
@@ -1373,25 +1406,27 @@ mod tests {
 
     #[test]
     fn enabling_everything_asks_for_the_query_already_on_screen() {
+        // Not yet answered exactly for this generation -> ask once on re-enable.
         assert!(everything_reenable_needs_request(
+            true, false, true, 4, false
+        ));
+        // Generation already holds a proven-exact answer -> nothing to catch up.
+        assert!(!everything_reenable_needs_request(
             true, false, true, 4, true
         ));
         // Already enabled, or still disabled: nothing to catch up.
         assert!(!everything_reenable_needs_request(
-            true, true, true, 4, true
+            true, true, true, 4, false
         ));
         assert!(!everything_reenable_needs_request(
-            false, false, true, 4, true
+            false, false, true, 4, false
         ));
-        // Empty or one-character query, or a request already in flight.
+        // Empty or one-character query.
         assert!(!everything_reenable_needs_request(
-            true, false, false, 0, true
-        ));
-        assert!(!everything_reenable_needs_request(
-            true, false, true, 1, true
+            true, false, false, 0, false
         ));
         assert!(!everything_reenable_needs_request(
-            true, false, true, 4, false
+            true, false, true, 1, false
         ));
     }
 

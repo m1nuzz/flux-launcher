@@ -466,7 +466,13 @@ fn query_everything(
             &format!("query={} rows={} bytes={}", query, results.len(), bytes),
         );
     }
-    let window = if keep_window {
+    // IPC header documents that reply `sort_type` "maybe different to requested
+    // sort type". The cutoff tie guard assumes DateModifiedDescending order and
+    // real DateModified values, so only build a window when both hold.
+    let window = if keep_window
+        && list.sort() == Sort::DateModifiedDescending
+        && list.request_flags().contains(RequestFlags::DateModified)
+    {
         let rows = list.iter().map(|item| {
             let title = item.get_string(RequestFlags::FileName).unwrap_or_default();
             let folder = item.get_string(RequestFlags::Path).unwrap_or_default();

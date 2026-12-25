@@ -246,15 +246,47 @@ pub(crate) fn spawn_everything_pipeline(
             "response-everything",
             &format!("query={} seq={}", response.query, response.sequence),
         );
+        let current_seq = sequence_for_everything.get();
+        let current_query = query_for_everything.get();
+        let current_norm = normalize_everything_query(&current_query);
+        let commit_core_if_ready = |providers: &mut ProviderResults| {
+            if providers.core_ready() {
+                let priorities = priorities_for_everything
+                    .get()
+                    .iter()
+                    .map(|entry| entry.id.clone())
+                    .collect::<Vec<_>>();
+                commit_provider_results(
+                    providers,
+                    &current_query,
+                    &priorities,
+                    selected_id_for_everything,
+                    selected_index_for_everything,
+                    selection_touched_for_everything,
+                    results_for_everything,
+                    history_mode_for_everything,
+                    Publish::DeferWhileTyping,
+                );
+            } else {
+                providers.pending_publish = true;
+            }
+        };
         if !auto_enable_everything_for_response.get() {
+            if response.sequence == current_seq && response.query == current_norm {
+                let mut providers = providers_for_everything.borrow_mut();
+                if providers.sequence == current_seq {
+                    // The provider is off, so an in-flight answer can no longer
+                    // be shown; release the generation rather than holding
+                    // `core_ready()` until the next keystroke.
+                    providers.everything_ready = true;
+                    commit_core_if_ready(&mut providers);
+                }
+            }
             everything_status_for_response.set(String::from(
                 "Everything auto-enable is disabled in Flux settings",
             ));
             return;
         }
-        let current_seq = sequence_for_everything.get();
-        let current_query = query_for_everything.get();
-        let current_norm = normalize_everything_query(&current_query);
         if !response.available {
             if response.sequence != current_seq || response.query != current_norm {
                 return;
@@ -274,6 +306,9 @@ pub(crate) fn spawn_everything_pipeline(
                     "Everything is not installed. Install it with winget to enable file search.",
                 ));
             }
+            // Failure still ends Everything's hold on `core_ready()`: commit or
+            // queue the partial snapshot so the panel never strands on old rows.
+            commit_core_if_ready(&mut providers);
             status_for_everything.set(response.status);
             return;
         }
@@ -307,26 +342,7 @@ pub(crate) fn spawn_everything_pipeline(
                 has_window
             ),
         );
-        if providers.core_ready() {
-            let priorities = priorities_for_everything
-                .get()
-                .iter()
-                .map(|entry| entry.id.clone())
-                .collect::<Vec<_>>();
-            commit_provider_results(
-                &mut providers,
-                &current_query,
-                &priorities,
-                selected_id_for_everything,
-                selected_index_for_everything,
-                selection_touched_for_everything,
-                results_for_everything,
-                history_mode_for_everything,
-                Publish::DeferWhileTyping,
-            );
-        } else {
-            providers.pending_publish = true;
-        }
+        commit_core_if_ready(&mut providers);
         status_for_everything.set(response.status);
     });
     let worker = EverythingWorker::spawn(everything_sender);

@@ -499,6 +499,25 @@ mod tests {
     }
 
     #[test]
+    fn opaque_lowercase_expansion_cannot_forge_a_local_match() {
+        // `"Ken_ke.txt"` contains literal `"ke"`, so Everything returns it for
+        // `base = "ke"`. Its `"ken"` match here would rely on `K` lowercasing
+        // to `'k'`, which Everything does not necessarily do: refuse to certify.
+        let rows = vec![
+            (String::from("Ken_ke.txt"), String::from("C:\\dir"), 10u64),
+            (String::from("ke_other.txt"), String::from("C:\\dir"), 9u64),
+        ];
+        let w = EverythingWindow::from_display_rows(String::from("ke"), rows, true)
+            .expect("non-empty fixture");
+        assert!(w.exact_results_for("ken").is_none());
+        // A pure ASCII segment of the same opaque row still matches soundly.
+        let found = w
+            .exact_results_for("ke")
+            .expect("base match on ASCII segment");
+        assert_eq!(found.len(), 2);
+    }
+
+    #[test]
     fn tie_group_crossing_the_cutoff_is_not_certified() {
         let rows: Vec<(String, String, u64)> = (0..32)
             .map(|i| {
@@ -742,8 +761,9 @@ mod tests {
                 let mut expected = Vec::new();
                 for (name, folder, _) in &rows {
                     // A local substring match is always definite (ASCII letters
-                    // fold to themselves); `opaque` only makes local misses
-                    // inconclusive, which the barrier already screens out.
+                    // fold to themselves and opaque chars emit U+FFFD, which a
+                    // plain ASCII query never contains); `opaque` only makes
+                    // local misses inconclusive, which the barrier screens out.
                     let (folded, _) = fold_filename(name);
                     if folded.contains(q) {
                         expected.push(make_everything_result(name, folder));
