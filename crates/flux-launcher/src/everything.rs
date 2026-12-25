@@ -147,7 +147,6 @@ impl Drop for EverythingStarterGuard {
     }
 }
 
-#[cfg(windows)]
 /// Spawn a console helper from the GUI-subsystem launcher without allocating a
 /// console window on screen. `CREATE_NO_WINDOW` (0x08000000) is what keeps a
 /// startup `tasklist` probe from flashing a terminal window for ~1 s.
