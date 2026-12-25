@@ -263,18 +263,21 @@ pub(crate) fn display_title(title: &str) -> String {
 
 /// The portion of `query` that should be matched against a row's title.
 ///
-/// Built-in keyword rows (Obsidian, Google) carry the keyword in the query even
-/// though it is not part of the result title: for `ob channels` the Obsidian
-/// row is titled `Channels`. Leaving `ob` in the highlight query made the
-/// subsequence match fail on the first `o` and bold nothing. Everything and
-/// application rows keep the raw query because their provider searched all of
-/// its tokens (for `ob chann`, `onboard-channels.mjs` matched both).
+/// Built-in keyword rows (Obsidian, Google, calculator) carry the keyword in
+/// the query even though it is not part of the result title: for `ob channels`
+/// the Obsidian row is titled `Channels`. Leaving `ob` in the highlight query
+/// made the subsequence match fail on the first `o` and bold nothing. Only
+/// `builtin:` rows are stripped: an external Flow plugin's own action keyword
+/// may collide with a builtin alias, and its titles are arbitrary. Everything
+/// and application rows keep the raw query because their provider searched all
+/// of its tokens (for `ob chann`, `onboard-channels.mjs` matched both).
 pub(crate) fn title_highlight_query(
     source: &flux_core::ResultSource,
+    result_id: &str,
     query: &str,
     settings: &Settings,
 ) -> String {
-    if *source != flux_core::ResultSource::Plugin {
+    if *source != flux_core::ResultSource::Plugin || !result_id.starts_with("builtin:") {
         return query.to_owned();
     }
     let trimmed = query.trim();
@@ -303,14 +306,14 @@ fn char_matches(left: char, right: char) -> bool {
     left.eq_ignore_ascii_case(&right) || left.to_lowercase().eq(right.to_lowercase())
 }
 
-/// Characters of the truncated display title to draw in bold for `query`.
+/// Characters of a truncated display title to draw in bold for `query`.
 ///
 /// Query terms match independently, each preferring a contiguous case-insensitive
 /// run and falling back to an in-order subsequence. Matching the whole query as
 /// one subsequence either bolded nothing when a keyword/syntax token was absent
 /// from the title, or bolded a misleading prefix such as `onboard-cha` for
 /// `ob chann`.
-pub(crate) fn title_match_flags(title: &str, query: &str) -> Vec<bool> {
+pub(crate) fn title_match_flags(title_chars: &[char], query: &str) -> Vec<bool> {
     let terms = query
         .split_whitespace()
         .filter_map(|token| {
@@ -329,7 +332,6 @@ pub(crate) fn title_match_flags(title: &str, query: &str) -> Vec<bool> {
         })
         .collect::<Vec<_>>();
 
-    let title_chars: Vec<char> = display_title(title).chars().collect();
     let mut matched_flags = vec![false; title_chars.len()];
     for term in terms {
         if term.len() > title_chars.len() {
@@ -369,7 +371,7 @@ pub(crate) fn title_match_doc(title: &str, query: &str) -> RichDoc {
     let mut para = Para::new();
 
     let title_chars: Vec<char> = display_title(title).chars().collect();
-    let matched_flags = title_match_flags(title, query);
+    let matched_flags = title_match_flags(&title_chars, query);
 
     let mut start = 0;
     while start < title_chars.len() {
@@ -904,9 +906,10 @@ mod tests {
     }
 
     fn bold_letters(title: &str, query: &str) -> String {
-        let flags = title_match_flags(title, query);
-        display_title(title)
-            .chars()
+        let title_chars: Vec<char> = display_title(title).chars().collect();
+        let flags = title_match_flags(&title_chars, query);
+        title_chars
+            .into_iter()
             .zip(flags)
             .filter(|(_, matched)| *matched)
             .map(|(character, _)| character)
@@ -924,20 +927,42 @@ mod tests {
         };
 
         assert_eq!(
-            title_highlight_query(&flux_core::ResultSource::Plugin, "ob channels", &settings),
+            title_highlight_query(
+                &flux_core::ResultSource::Plugin,
+                "builtin:obsidian:notes/channels.md",
+                "ob channels",
+                &settings
+            ),
             "channels"
         );
         assert_eq!(bold_letters("Channels", "channels"), "Channels");
         assert_eq!(
-            title_highlight_query(&flux_core::ResultSource::Plugin, "g тест", &settings),
+            title_highlight_query(
+                &flux_core::ResultSource::Plugin,
+                "builtin:google-search",
+                "g тест",
+                &settings
+            ),
             "тест"
         );
         assert_eq!(bold_letters("Search Google: тест", "тест"), "тест");
         // Everything rows keep every token because their provider searched all
-        // of them; only the built-in keyword is stripped for plugin rows.
+        // of them; only built-in rows get the keyword stripped.
         assert_eq!(
             title_highlight_query(
                 &flux_core::ResultSource::Everything,
+                "builtin:obsidian:notes/channels.md",
+                "ob channels",
+                &settings
+            ),
+            "ob channels"
+        );
+        // An external Flow plugin's own action keyword may collide with a
+        // builtin alias, and its titles are arbitrary: never strip there.
+        assert_eq!(
+            title_highlight_query(
+                &flux_core::ResultSource::Plugin,
+                "flow:acme.lookup:0",
                 "ob channels",
                 &settings
             ),
@@ -948,11 +973,37 @@ mod tests {
         assert_eq!(
             title_highlight_query(
                 &flux_core::ResultSource::Plugin,
+                "builtin:obsidian:create:vault",
                 "vault channels",
                 &settings
             ),
             "channels"
         );
+    }
+
+    #[test]
+    fn disabled_providers_and_non_builtin_rows_keep_the_raw_query() {
+        let settings = Settings {
+            google_enabled: false,
+            google_alias: String::from("g"),
+            obsidian_enabled: false,
+            obsidian_alias: String::from("ob"),
+            ..Default::default()
+        };
+        for source in [
+            flux_core::ResultSource::Plugin,
+            flux_core::ResultSource::BuiltIn,
+            flux_core::ResultSource::Everything,
+        ] {
+            assert_eq!(
+                title_highlight_query(&source, "builtin:google-search", "g тест", &settings),
+                "g тест",
+                "a disabled provider cannot strip its keyword"
+            );
+        }
+        // The calculator row's title is the computed answer, so the expression
+        // never matches and nothing is bold.
+        assert_eq!(bold_letters("= 2", "1+1"), "");
     }
 
     #[test]

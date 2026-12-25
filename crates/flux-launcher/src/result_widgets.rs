@@ -30,6 +30,10 @@ pub(crate) struct ResultRowAnchor {
     pub(crate) title: String,
     pub(crate) result_source: ResultSource,
     pub(crate) settings: Arc<RwLock<Settings>>,
+    /// The highlight query the title doc was built from. Recomputed on every
+    /// update pass and compared, so a changed alias or a disabled provider
+    /// repaints the bold spans even while the query text stays the same.
+    pub(crate) last_highlight_query: String,
     pub(crate) title_doc_signal: Signal<RichDoc>,
     pub(crate) trailing_signal: Signal<String>,
     pub(crate) selected_id: Signal<String>,
@@ -92,16 +96,20 @@ impl Widget for ResultRowAnchor {
         let selection_changed = self.last_selected != Some(selected);
         let query_changed = self.last_query != query;
         let scroll_requested = self.scroll_pending.get();
-        if selection_changed || query_changed {
-            let highlight_query = crate::title_highlight_query(
-                &self.result_source,
-                &query,
-                &self
-                    .settings
-                    .read()
-                    .map(|settings| settings.clone())
-                    .unwrap_or_default(),
-            );
+        // Reading the applied settings is cheap; comparing against the cached
+        // highlight query is what decides whether the rich text is rebuilt.
+        let highlight_query = crate::title_highlight_query(
+            &self.result_source,
+            &self.result_id,
+            &query,
+            &self
+                .settings
+                .read()
+                .map(|settings| settings.clone())
+                .unwrap_or_default(),
+        );
+        let highlight_changed = self.last_highlight_query != highlight_query;
+        if selection_changed || query_changed || highlight_changed {
             self.title_doc_signal
                 .set(crate::title_match_doc(&self.title, &highlight_query));
             self.trailing_signal.set(if selected {
@@ -112,6 +120,7 @@ impl Widget for ResultRowAnchor {
         }
         self.last_selected = Some(selected);
         self.last_query = query;
+        self.last_highlight_query = highlight_query;
         // A restored selection is not navigation: no key asked for it, so nothing
         // else scrolls to it. Reveal it once, on the first pass that has geometry.
         if self.reveal_on_build {

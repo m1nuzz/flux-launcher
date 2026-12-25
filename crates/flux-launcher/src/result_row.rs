@@ -133,6 +133,7 @@ pub(crate) fn result_row(
     );
     let highlight_query = crate::title_highlight_query(
         &result_for_actions.source,
+        &id,
         &query.get(),
         &settings
             .read()
@@ -151,6 +152,7 @@ pub(crate) fn result_row(
             title: title.clone(),
             result_source: result_for_actions.source.clone(),
             settings: Arc::clone(&settings),
+            last_highlight_query: highlight_query,
             title_doc_signal,
             trailing_signal,
             selected_id,

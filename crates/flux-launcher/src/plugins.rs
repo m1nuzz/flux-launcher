@@ -550,16 +550,20 @@ mod tests {
 
     #[test]
     fn builtin_keyword_gate_agrees_with_the_builtin_providers() {
+        // Calculator and Google are pure, so they can be compared to the real
+        // providers. The Obsidian provider answers from the vaults installed on
+        // this machine (`%APPDATA%\\obsidian\\obsidian.json`), so including it
+        // here would make the test fail on any machine without Obsidian - its
+        // keyword parsing is covered by the direct gate test above instead.
         let cases = [
-            ("1+1", true, "ob", true, "g"),
-            ("g тест", true, "ob", true, "g"),
-            ("g:тест", true, "ob", true, "g"),
-            ("G ТЕСТ", true, "ob", true, "g"),
-            ("find:notes", true, "ob", true, "find"),
-            ("ob notes", true, "ob", true, "g"),
-            ("vault notes", true, "vault", true, "g"),
-            ("ob", true, "ob", true, "g"),
-            ("chatgpt", true, "ob", true, "g"),
+            ("1+1", false, "ob", true, "g"),
+            ("g тест", false, "ob", true, "g"),
+            ("g:тест", false, "ob", true, "g"),
+            ("G ТЕСТ", false, "ob", true, "g"),
+            ("find:notes", false, "ob", true, "find"),
+            ("ob", false, "ob", true, "g"),
+            ("chatgpt", false, "ob", true, "g"),
+            ("1+1", false, "ob", false, "g"),
             ("g тест", false, "ob", false, "g"),
         ];
         for (query, obsidian_enabled, obsidian_keyword, google_enabled, google_keyword) in cases {
