@@ -178,9 +178,15 @@ builtin:
     create_note: "创建笔记：%{name}"
     vault_subtitle: "Obsidian • %{vault}"
   system:
-    title: "%{name} —— 按 Enter 立即执行"
-    title_timeout: "%{name} 将在 %{seconds} 秒后执行 —— 按 Enter 运行"
-    subtitle: "系统命令 • Windows shell"
+    title: "%{name}"
+    title_timeout: "将在 %{seconds} 秒后%{name}"
+    subtitle: "Windows 系统操作"
+    command_shutdown: "关机"
+    command_restart: "重启"
+    command_sign_out: "注销"
+    command_lock: "锁定"
+    command_sleep: "睡眠"
+    command_hibernate: "休眠"
 action:
   open: 打开
   copy_name: 复制名称

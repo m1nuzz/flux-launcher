@@ -366,42 +366,42 @@ const SYSTEM_COMMAND_SPECS: &[SystemCommandSpec] = &[
         program: "shutdown.exe",
         base_arguments: "/s",
         timeout_capable: true,
-        keywords: &["shutdown", "power off", "关机"],
+        keywords: &["shutdown", "sd", "power off", "poweroff", "关机"],
     },
     SystemCommandSpec {
         id: "system-command:restart",
         program: "shutdown.exe",
         base_arguments: "/r",
         timeout_capable: true,
-        keywords: &["restart", "reboot", "重启"],
+        keywords: &["restart", "reboot", "rs", "重启"],
     },
     SystemCommandSpec {
         id: "system-command:sign-out",
         program: "shutdown.exe",
         base_arguments: "/l",
         timeout_capable: false,
-        keywords: &["sign out", "log off", "注销"],
+        keywords: &["sign out", "log off", "logout", "so", "注销"],
     },
     SystemCommandSpec {
         id: "system-command:lock",
         program: "rundll32.exe",
         base_arguments: "user32.dll,LockWorkStation",
         timeout_capable: false,
-        keywords: &["lock", "锁定"],
+        keywords: &["lock", "lk", "锁定"],
     },
     SystemCommandSpec {
         id: "system-command:sleep",
         program: "rundll32.exe",
         base_arguments: "powrprof.dll,SetSuspendState 0,1,0",
         timeout_capable: false,
-        keywords: &["sleep", "睡眠"],
+        keywords: &["sleep", "sl", "睡眠"],
     },
     SystemCommandSpec {
         id: "system-command:hibernate",
         program: "shutdown.exe",
         base_arguments: "/h",
         timeout_capable: false,
-        keywords: &["hibernate", "休眠"],
+        keywords: &["hibernate", "hib", "休眠"],
     },
 ];
 
@@ -417,14 +417,17 @@ impl BuiltinProvider for SystemCommandProvider {
             return Vec::new();
         }
         let normalized = query.to_ascii_lowercase();
-        let (keyword, remainder) = match normalized.split_once(char::is_whitespace) {
-            Some((keyword, rest)) => (keyword, rest.trim()),
-            None => (normalized.as_str(), ""),
-        };
-        let Some(spec) = SYSTEM_COMMAND_SPECS
-            .iter()
-            .find(|spec| spec.keywords.contains(&keyword))
-        else {
+        let Some((spec, remainder)) = SYSTEM_COMMAND_SPECS.iter().find_map(|spec| {
+            spec.keywords.iter().find_map(|keyword| {
+                let remainder = normalized.strip_prefix(*keyword)?;
+                if remainder.is_empty() || remainder.chars().next().is_some_and(char::is_whitespace)
+                {
+                    Some((spec, remainder.trim()))
+                } else {
+                    None
+                }
+            })
+        }) else {
             return Vec::new();
         };
         // 参数透传：只有 shutdown / restart 接受纯数字超时秒数。
@@ -457,11 +460,7 @@ impl BuiltinProvider for SystemCommandProvider {
             result: SearchResult {
                 id: spec.id.to_owned(),
                 title,
-                subtitle: t!(
-                    "builtin.system.subtitle",
-                    name = command_display_name(spec.id)
-                )
-                .into_owned(),
+                subtitle: t!("builtin.system.subtitle").into_owned(),
                 kind: ResultKind::Command,
                 source: ResultSource::BuiltIn,
                 target: None,
@@ -474,15 +473,15 @@ impl BuiltinProvider for SystemCommandProvider {
     }
 }
 
-fn command_display_name(id: &str) -> &'static str {
+fn command_display_name(id: &str) -> String {
     match id {
-        "system-command:shutdown" => "shutdown",
-        "system-command:restart" => "restart",
-        "system-command:sign-out" => "sign out",
-        "system-command:lock" => "lock",
-        "system-command:sleep" => "sleep",
-        "system-command:hibernate" => "hibernate",
-        _ => "?",
+        "system-command:shutdown" => t!("builtin.system.command_shutdown").into_owned(),
+        "system-command:restart" => t!("builtin.system.command_restart").into_owned(),
+        "system-command:sign-out" => t!("builtin.system.command_sign_out").into_owned(),
+        "system-command:lock" => t!("builtin.system.command_lock").into_owned(),
+        "system-command:sleep" => t!("builtin.system.command_sleep").into_owned(),
+        "system-command:hibernate" => t!("builtin.system.command_hibernate").into_owned(),
+        _ => String::from("?"),
     }
 }
 

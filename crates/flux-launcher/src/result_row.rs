@@ -371,6 +371,7 @@ pub(crate) fn result_row(
     let (glyph, glyph_font) = match id.as_str() {
         "empty-recycle-bin" => (String::from("\u{ea99}"), "Segoe Fluent Icons"),
         "open-recycle-bin" => (String::from("\u{e74d}"), "Segoe Fluent Icons"),
+        id if id.starts_with("system-command:") => (String::from("\u{e7e8}"), "Segoe Fluent Icons"),
         _ if subtitle.contains("Application") => (String::from("◉"), LAUNCHER_FONT_FAMILY),
         _ => (String::from("▣"), LAUNCHER_FONT_FAMILY),
     };

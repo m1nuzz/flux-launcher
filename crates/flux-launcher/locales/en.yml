@@ -178,9 +178,15 @@ builtin:
     create_note: "Create note: %{name}"
     vault_subtitle: "Obsidian • %{vault}"
   system:
-    title: "%{name} — press Enter to run now"
-    title_timeout: "%{name} in %{seconds}s — press Enter to run"
-    subtitle: "System command • Windows shell"
+    title: "%{name}"
+    title_timeout: "%{name} in %{seconds}s"
+    subtitle: "Windows system action"
+    command_shutdown: "Shut down"
+    command_restart: "Restart"
+    command_sign_out: "Sign out"
+    command_lock: "Lock"
+    command_sleep: "Sleep"
+    command_hibernate: "Hibernate"
 action:
   open: Open
   copy_name: Copy name
