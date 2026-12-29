@@ -60,8 +60,8 @@ pub(crate) fn dispatch_query(
             built_in_results.is_empty(),
             current_results.get().is_empty(),
         );
+        selection_touched.set(false);
         if publish_initial_results {
-            selection_touched.set(false);
             selected_index.set(0);
             selected_id.set(
                 built_in_results
