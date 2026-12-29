@@ -187,6 +187,12 @@ builtin:
     command_lock: "锁定"
     command_sleep: "睡眠"
     command_hibernate: "休眠"
+    confirm_title: "确认系统操作"
+    confirm_shutdown_now: "Flux 将立即关闭 Windows。是否继续？"
+    confirm_shutdown_timeout: "Flux 将在 %{seconds} 秒后关闭 Windows。是否继续？"
+    confirm_restart_now: "Flux 将立即重启 Windows。是否继续？"
+    confirm_restart_timeout: "Flux 将在 %{seconds} 秒后重启 Windows。是否继续？"
+    confirm_button: "确认执行"
 action:
   open: 打开
   copy_name: 复制名称

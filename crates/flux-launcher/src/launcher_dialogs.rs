@@ -1,11 +1,14 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 
-use flux_core::Settings;
-use windui::prelude::{Color, Element, Signal, Truncate};
+use flux_core::{SearchResult, Settings};
+use windui::prelude::{signal, Color, Element, Signal, Truncate};
 
 use crate::everything;
 use crate::i18n::I18nHub;
 use crate::launch;
+use crate::plugins::{self, PluginAction};
 use crate::settings_state::save_settings;
 
 pub(crate) struct EverythingInstallPromptContext {
@@ -151,6 +154,124 @@ pub(crate) fn recycle_bin_dialog(context: RecycleBinDialogContext) -> Element {
                             empty_status.set(t!("recycle_bin.empty_failed").into_owned());
                         }
                     }),
+            ),
+    )
+}
+
+#[derive(Clone)]
+pub(crate) struct SystemCommandConfirmationState {
+    pub(crate) visible: Signal<bool>,
+    message: Signal<String>,
+    pending_action: Rc<RefCell<Option<PluginAction>>>,
+}
+
+impl SystemCommandConfirmationState {
+    pub(crate) fn new() -> Self {
+        Self {
+            visible: signal(false),
+            message: signal(String::new()),
+            pending_action: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    /// 仅拦截关机和重启；确认前不启动系统命令。
+    pub(crate) fn request_if_needed(&self, result: &SearchResult, action: &PluginAction) -> bool {
+        let is_restart = match result.id.as_str() {
+            "system-command:shutdown" => false,
+            "system-command:restart" => true,
+            _ => return false,
+        };
+        let PluginAction::RunCommand { .. } = action else {
+            return false;
+        };
+        let mut pending_action = action.clone();
+        let PluginAction::RunCommand { arguments, .. } = &mut pending_action else {
+            return false;
+        };
+        if command_timeout(arguments).is_none() {
+            arguments.push_str(" /t 0");
+        }
+        let seconds = command_timeout(arguments).unwrap_or_default();
+        let message = match (is_restart, seconds) {
+            (false, 0) => t!("builtin.system.confirm_shutdown_now").into_owned(),
+            (false, seconds) => {
+                t!("builtin.system.confirm_shutdown_timeout", seconds = seconds).into_owned()
+            }
+            (true, 0) => t!("builtin.system.confirm_restart_now").into_owned(),
+            (true, seconds) => {
+                t!("builtin.system.confirm_restart_timeout", seconds = seconds).into_owned()
+            }
+        };
+        self.message.set(message);
+        *self.pending_action.borrow_mut() = Some(pending_action);
+        self.visible.set(true);
+        true
+    }
+}
+
+fn command_timeout(arguments: &str) -> Option<u32> {
+    let mut parts = arguments.split_whitespace();
+    while let Some(part) = parts.next() {
+        if part.eq_ignore_ascii_case("/t") {
+            return parts.next()?.parse().ok();
+        }
+    }
+    None
+}
+
+pub(crate) fn system_command_confirmation_dialog(
+    state: SystemCommandConfirmationState,
+    i18n_hub: I18nHub,
+) -> Element {
+    let visible = state.visible;
+    let message = state.message;
+    let close_visible = visible;
+    let close_pending = Rc::clone(&state.pending_action);
+    let cancel_visible = visible;
+    let cancel_pending = Rc::clone(&state.pending_action);
+    let confirm_visible = visible;
+    let confirm_pending = Rc::clone(&state.pending_action);
+    let cancel_i18n = i18n_hub.clone();
+    let confirm_i18n = i18n_hub.clone();
+
+    Element::dialog_panel(
+        visible,
+        t!("builtin.system.confirm_title").into_owned(),
+        400,
+        move |_| {
+            close_visible.set(false);
+            close_pending.borrow_mut().take();
+        },
+        Element::label_signal(message)
+            .font_size(13.0)
+            .fg(Color::rgba(245, 248, 255, 245))
+            .max_lines(3)
+            .truncate(Truncate::End),
+        Element::row()
+            .width_match()
+            .spacing(8)
+            .child(Element::flex_spacer())
+            .child(
+                Element::button(cancel_i18n.tr(|| t!("common.cancel").into_owned()))
+                    .neutral()
+                    .outline_soft()
+                    .on_click(move |_| {
+                        cancel_visible.set(false);
+                        cancel_pending.borrow_mut().take();
+                    }),
+            )
+            .child(
+                Element::button(
+                    confirm_i18n.tr(|| t!("builtin.system.confirm_button").into_owned()),
+                )
+                .danger()
+                .on_click(move |ctx| {
+                    confirm_visible.set(false);
+                    if let Some(action) = confirm_pending.borrow_mut().take() {
+                        plugins::execute_async(action);
+                        ctx.hide_window();
+                    }
+                }),
             ),
     )
 }

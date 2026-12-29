@@ -54,6 +54,7 @@ pub(crate) struct KeyInputContext {
     pub(crate) action_items: Signal<Vec<crate::actions::ActionItem>>,
     pub(crate) action_scroll_pending: Signal<bool>,
     pub(crate) recycle_bin_confirmation: Signal<bool>,
+    pub(crate) system_command_confirmation: crate::launcher_dialogs::SystemCommandConfirmationState,
     pub(crate) inline_completion: Signal<String>,
     pub(crate) settings_visible: Signal<bool>,
     pub(crate) history_mode: Signal<bool>,
@@ -77,6 +78,7 @@ pub(crate) struct KeyInputContext {
 /// 与 `main.rs` 原 `on_key` 闭包逐行等价：录制激活键、复制快捷键、历史模式、
 /// 内联补全、Tab 选择、动作模式、以管理员运行、以及上/下/右/回车导航。
 pub(crate) fn handle_key_input(event: KeyEvent, keys: &KeyInputContext) -> bool {
+    let system_command_confirmation = keys.system_command_confirmation.clone();
     let KeyInputContext {
         activation:
             ActivationRecorderContext {
@@ -101,6 +103,7 @@ pub(crate) fn handle_key_input(event: KeyEvent, keys: &KeyInputContext) -> bool 
         action_items,
         action_scroll_pending,
         recycle_bin_confirmation,
+        system_command_confirmation: _,
         inline_completion,
         settings_visible,
         history_mode,
@@ -380,6 +383,7 @@ pub(crate) fn handle_key_input(event: KeyEvent, keys: &KeyInputContext) -> bool 
             selected_id,
             selected_index,
             recycle_bin_confirmation,
+            system_command_confirmation,
             settings_visible,
             window_size: size.clone(),
             window_op: window_op.clone(),

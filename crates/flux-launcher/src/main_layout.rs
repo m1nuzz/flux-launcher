@@ -19,7 +19,7 @@ use windui::render::Canvas;
 use crate::action_panel;
 use crate::actions::ActionItem;
 use crate::i18n::I18nHub;
-use crate::launcher_dialogs;
+use crate::launcher_dialogs::{self, SystemCommandConfirmationState};
 use crate::plugins::PluginAction;
 use crate::query::ProviderResults;
 use crate::result_row::result_row;
@@ -80,6 +80,7 @@ pub(crate) struct LauncherLayoutContext {
     pub(crate) icon_refresh_generation: Signal<u64>,
     pub(crate) history_mode: Signal<bool>,
     pub(crate) recycle_bin_confirmation: Signal<bool>,
+    pub(crate) system_command_confirmation: SystemCommandConfirmationState,
     pub(crate) everything_prompt_visible: Signal<bool>,
     pub(crate) everything_status: Signal<String>,
     pub(crate) status: Signal<String>,
@@ -122,6 +123,7 @@ pub(crate) fn build_launcher_layout(context: LauncherLayoutContext) -> LauncherL
         icon_refresh_generation,
         history_mode,
         recycle_bin_confirmation,
+        system_command_confirmation,
         everything_prompt_visible,
         everything_status,
         status,
@@ -149,6 +151,7 @@ pub(crate) fn build_launcher_layout(context: LauncherLayoutContext) -> LauncherL
     let query_for_rows = query;
     let scroll_request_for_rows = signal(false);
     let settings_visible_for_rows = settings_visible;
+    let system_command_confirmation_for_rows = system_command_confirmation.clone();
     let window_size_slot_for_rows = Rc::clone(action_window_slot);
     let search_placeholder = i18n_hub.tr(|| t!("search.placeholder").into_owned());
     let search_box = Element::text_input(query, search_placeholder)
@@ -205,6 +208,7 @@ pub(crate) fn build_launcher_layout(context: LauncherLayoutContext) -> LauncherL
             history_mode_for_rows,
             query_caret_position,
             recycle_bin_confirmation,
+            system_command_confirmation_for_rows.clone(),
             settings_visible_for_rows,
             Rc::clone(&window_size_slot_for_rows),
         )
@@ -235,6 +239,10 @@ pub(crate) fn build_launcher_layout(context: LauncherLayoutContext) -> LauncherL
             status,
             i18n_hub: i18n_hub.clone(),
         });
+    let system_command_confirmation_dialog = launcher_dialogs::system_command_confirmation_dialog(
+        system_command_confirmation,
+        i18n_hub.clone(),
+    );
 
     let action_list = action_panel::action_list(action_panel::ActionListContext {
         action_items: action_items_for_rows,
@@ -272,6 +280,7 @@ pub(crate) fn build_launcher_layout(context: LauncherLayoutContext) -> LauncherL
         .child(action_bar)
         .child(action_list)
         .child(recycle_bin_dialog)
+        .child(system_command_confirmation_dialog)
         .child(everything_install_prompt);
     let launcher_surface = Element::stack()
         .fill()

@@ -352,6 +352,7 @@ pub(crate) fn result_row(
     history_mode: Signal<bool>,
     query_caret_position: Signal<usize>,
     recycle_bin_confirmation: Signal<bool>,
+    system_command_confirmation: crate::launcher_dialogs::SystemCommandConfirmationState,
     settings_visible: Signal<bool>,
     window_size_slot: Rc<RefCell<Option<WindowSizeHandle>>>,
 ) -> Element {
@@ -513,6 +514,9 @@ pub(crate) fn result_row(
                 return;
             }
             if let Some(action) = plugin_actions.borrow().get(&id).cloned() {
+                if system_command_confirmation.request_if_needed(&result_for_actions, &action) {
+                    return;
+                }
                 plugins::execute_async(action);
                 ctx.hide_window();
             }

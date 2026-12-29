@@ -281,6 +281,7 @@ pub(crate) struct EnterKeyContext {
     pub(crate) selected_id: Signal<String>,
     pub(crate) selected_index: Signal<usize>,
     pub(crate) recycle_bin_confirmation: Signal<bool>,
+    pub(crate) system_command_confirmation: crate::launcher_dialogs::SystemCommandConfirmationState,
     pub(crate) settings_visible: Signal<bool>,
     pub(crate) window_size: WindowSizeHandle,
     pub(crate) window_op: WindowOpHandle,
@@ -323,8 +324,13 @@ pub(crate) fn handle_enter_key(context: &EnterKeyContext) -> bool {
             launch::open_path_async(target);
             context.window_op.hide_window();
         } else if let Some(action) = context.plugin_actions.borrow().get(&result.id).cloned() {
-            plugins::execute_async(action);
-            context.window_op.hide_window();
+            if !context
+                .system_command_confirmation
+                .request_if_needed(&result, &action)
+            {
+                plugins::execute_async(action);
+                context.window_op.hide_window();
+            }
         }
     }
     true

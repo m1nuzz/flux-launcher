@@ -13,6 +13,7 @@ use crate::everything;
 use crate::hotkeys;
 use crate::icons;
 use crate::launch;
+use crate::launcher_dialogs::SystemCommandConfirmationState;
 use crate::launcher_state::{LauncherSetup, LauncherState};
 use crate::main_interval;
 use crate::main_key_input;
@@ -122,6 +123,7 @@ pub(crate) fn run_launcher(setup: LauncherSetup, single_instance_disabled: bool)
         selection_color,
         caret_duration,
     } = state;
+    let system_command_confirmation = SystemCommandConfirmationState::new();
 
     let results = search_state.results;
     let provider_results = search_state.provider_results;
@@ -152,6 +154,7 @@ pub(crate) fn run_launcher(setup: LauncherSetup, single_instance_disabled: bool)
         icon_refresh_generation,
         history_mode,
         recycle_bin_confirmation,
+        system_command_confirmation: system_command_confirmation.clone(),
         everything_prompt_visible,
         everything_status,
         status,
@@ -284,6 +287,7 @@ pub(crate) fn run_launcher(setup: LauncherSetup, single_instance_disabled: bool)
             action_items,
             action_scroll_pending,
             recycle_bin_confirmation,
+            system_command_confirmation: system_command_confirmation.clone(),
             plugin_actions: Rc::clone(&plugin_actions),
             inline_completion,
             settings_visible,

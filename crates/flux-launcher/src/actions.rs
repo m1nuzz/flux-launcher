@@ -101,12 +101,17 @@ pub(crate) fn actions_for_result(
             kind: ActionKind::CopyFolderPath,
         });
     }
-    if let Some(invocation) = plugin_actions.get(&result.id).cloned() {
-        actions.push(ActionItem {
-            id: format!("{}:plugin", result.id),
-            label: String::from(plugin_action_label(&invocation)),
-            kind: ActionKind::RunPlugin(invocation),
-        });
+    if !matches!(
+        result.id.as_str(),
+        "system-command:shutdown" | "system-command:restart"
+    ) {
+        if let Some(invocation) = plugin_actions.get(&result.id).cloned() {
+            actions.push(ActionItem {
+                id: format!("{}:plugin", result.id),
+                label: String::from(plugin_action_label(&invocation)),
+                kind: ActionKind::RunPlugin(invocation),
+            });
+        }
     }
     if !matches!(result.kind, ResultKind::Application) {
         actions.push(ActionItem {
