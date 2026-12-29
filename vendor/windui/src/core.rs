@@ -1431,7 +1431,11 @@ impl EventCtx<'_> {
         }
     }
     /// 请求在 `pos`（逻辑坐标）弹出浮层菜单。宿主接管渲染、命中与项激活。
-    /// `min_width`：最小宽度（0=按内容；下拉传控件宽度对齐）。
+    /// `min_width`：最小宽度（0=按内容）。
+    ///
+    /// `pos` 按**指针位置**处理：面板错开它几像素弹出，放不下时翻到它的另一侧，保证
+    /// 指针不落在面板里。要贴着控件弹（下拉、按钮菜单），用
+    /// [`show_dropdown_menu`](Self::show_dropdown_menu)，它以控件矩形为锚、只做上下翻转。
     pub fn show_menu(&mut self, pos: Point, items: Vec<MenuItem>, min_width: i32) {
         self.out.menu = Some(MenuRequest {
             pos,

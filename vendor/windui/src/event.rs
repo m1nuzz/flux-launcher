@@ -539,13 +539,14 @@ impl MenuItem {
 /// 控件经 `EventCtx::show_context_menu` / `show_menu` 发起的浮层请求。
 #[derive(Clone)]
 pub struct MenuRequest {
-    /// 锚点（逻辑坐标，菜单左上角，宿主据窗口边界钳制）。
+    /// 逻辑坐标下的锚点：普通右键菜单/`show_menu` 传指针位置，宿主会错开指针并在
+    /// 空间不足时翻到指针另一侧；下拉菜单传控件贴边位置，由 `anchor_top` 指定翻转锚。
     pub pos: Point,
     pub items: Vec<MenuItem>,
     /// 最小宽度（逻辑 px，0=按内容）。下拉用控件宽度对齐。
     pub min_width: i32,
-    /// 下拉控件自身的顶部 y（逻辑坐标）：空间不足时菜单向上翻转，避免遮住控件。
-    /// 普通右键菜单留 None，不需要翻转语义。
+    /// 下拉/复选菜单控件自身的顶部 y（逻辑坐标）：空间不足时菜单向上翻转，避免遮住控件。
+    /// 普通右键菜单留 `None`（走指针定位语义）。
     pub anchor_top: Option<i32>,
     /// 项重建器：粘滞项（[`MenuItem::stay_open`]）点击后调用它重新生成整棵项树，
     /// 使勾选态/标签在菜单不关闭的前提下原地刷新。`None` 则粘滞项点击后菜单内容不变。
