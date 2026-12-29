@@ -130,6 +130,7 @@ Flux Launcher 是使用 Rust 编写的 Windows 11 原生启动器。
 * 多步骤或存在外部阻塞的任务，在 `doc/plan/` 记录方案、验证标准和阻塞；任务状态在 Beads 跟踪。
 * Beads（`bd`）是任务状态、负责人、优先级、依赖和待办事项的唯一权威来源；开工前检查并更新对应 Issue。不得以 Markdown 台账、未完成列表或 TODO 文件作为并行任务跟踪系统。
 * Windows 上运行 `bd` 时，必须使用能访问 canonical `.beads` 数据库的正常用户上下文。若受限沙箱的 Windows 身份与用户终端不同，沙箱中的 `database not found` 不能作为数据库损坏证据；不得在沙箱中新建、恢复或复制第二份数据库。应在正常用户上下文核对/更新 Beads；若该上下文不可用，记录为工具阻塞并说明所需操作。
+* 临时 Beads/Dolt 缓解措施：若 Windows 沙箱内 `bd status` 同时报告无法加载 database configuration 与 `database not found`，只读检查 `HOME`、`USERPROFILE`、`TEMP`、`LOCALAPPDATA` 和 `DOLT_ROOT_PATH`。若 `HOME` 与 `DOLT_ROOT_PATH` 均为空，可仅在当前 PowerShell 进程将 `DOLT_ROOT_PATH` 指向 `$env:TEMP` 下的可写目录，创建该目录后重试 `bd status`。例如：`$env:DOLT_ROOT_PATH = Join-Path $env:TEMP 'beads-dolt-root'; New-Item -ItemType Directory -Force $env:DOLT_ROOT_PATH | Out-Null; bd status`。这是针对 Dolt root 路径解析问题的临时缓解，不是数据库修复；不得持久修改环境变量、初始化、复制或恢复数据库，也不能替代正常用户上下文中的任务状态更新。后续升级 Beads 后，在未设置该变量的进程中验证 `bd status`；确认升级已解决问题后，删除本条临时说明。
 * `doc/` 用于保存背景、方案、实现说明、验证结果和历史证据。
 * `doc/guide/` 是持续维护资料，应随实现更新；远程跟踪结论按需检索，任务状态和候选由 Beads 跟踪。
 * 删除 `doc/` 下已有文档前需取得用户明确确认；`doc/` 被忽略，删除后无法通过 Git 恢复。
