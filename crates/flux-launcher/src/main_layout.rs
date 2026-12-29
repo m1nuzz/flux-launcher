@@ -280,12 +280,12 @@ pub(crate) fn build_launcher_layout(context: LauncherLayoutContext) -> LauncherL
         .child(action_bar)
         .child(action_list)
         .child(recycle_bin_dialog)
-        .child(system_command_confirmation_dialog)
         .child(everything_install_prompt);
     let launcher_surface = Element::stack()
         .fill()
         .bg(Color::rgba(0, 0, 0, 0))
-        .child(launcher_content.align(Align::Center));
+        .child(launcher_content.align(Align::Center))
+        .child(system_command_confirmation_dialog);
 
     LauncherLayout {
         scroll_request: scroll_request_for_rows,
