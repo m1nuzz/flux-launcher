@@ -102,6 +102,12 @@ pub(crate) fn normalize_everything_query(query: &str) -> String {
             return unquoted.to_owned();
         }
     }
+    if trimmed
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("dir:"))
+    {
+        return format!("folder:{}", &trimmed[4..]);
+    }
     let Some(rest) = trimmed.strip_prefix('.') else {
         return trimmed.to_owned();
     };

@@ -38,7 +38,7 @@ Flux Launcher CN 面向希望拥有一款快速、键盘优先、外观原生、
 | ------------- | ---------------------------------------------------------------------- |
 | 原生 Windows UI | 仅使用 Rust 与 windui，支持 Windows 11 Acrylic，并在合成不可用时提供半透明回退                |
 | 应用优先搜索        | 已安装的应用程序与快捷方式排在普通索引文件与文件夹之前                                            |
-| 文件搜索          | Everything IPC，支持 `ext:zip`、`parent:`、`file:`、`folder:`、`dm:today` 等查询 |
+| 文件搜索          | Everything IPC，支持 `ext:zip`、`parent:`、`file:`、`folder:` / `dir:`、`dm:today` 等查询 |
 | 内置 provider   | Google 搜索（`g`）与 Obsidian 笔记库搜索（`ob`）                                   |
 | 插件兼容          | 兼容旧版 Flow `Executable`/`Executable_V2` JSON-RPC 插件，以及隔离的原生 Rust 社区插件   |
 | 键盘工作流         | 结果导航、操作模式、历史记录、复制路径、以管理员身份运行、打开文件位置                                    |
@@ -71,6 +71,7 @@ Flux Launcher CN 将用户设置存储在 `%APPDATA%\FluxLauncher\settings.json`
 | `Alt+Space`                   | 显示或隐藏启动器                 |
 | `Steam`、`Chrome` 或任意应用名       | 优先搜索已安装的应用程序             |
 | `ext:zip`、`.zip`、`.mp4 video` | 按文件扩展名搜索 Everything      |
+| `folder:*maven*`、`dir:*maven*` | 只搜索名称包含 `maven` 的文件夹        |
 | `g space exploration`         | 在默认浏览器中打开 Google 搜索      |
 | `ob project roadmap`          | 搜索 Obsidian 笔记库          |
 | `Ctrl+H`                      | 打开已提交的查询历史               |

@@ -37,7 +37,7 @@ Flux is designed for users who want a fast, keyboard-first Windows launcher with
 | --- | --- |
 | Native Windows UI | Rust and windui only, with Windows 11 Acrylic and a translucent fallback when composition is unavailable |
 | App-first search | Installed applications and shortcuts are ranked ahead of ordinary indexed files and folders |
-| File search | Everything IPC with support for queries such as `ext:zip`, `parent:`, `file:`, `folder:`, and `dm:today` |
+| File search | Everything IPC with support for queries such as `ext:zip`, `parent:`, `file:`, `folder:` / `dir:`, and `dm:today` |
 | Built-in providers | Google Search with `g` and Obsidian vault search with `ob` |
 | Plugin compatibility | Legacy Flow `Executable`/`Executable_V2` JSON-RPC plugins plus isolated native Rust community plugins |
 | Keyboard workflow | Result navigation, action mode, history, copy path, run as administrator, and open file location |
@@ -70,6 +70,7 @@ Flux stores user settings in `%APPDATA%\FluxLauncher\settings.json`. The default
 | `Alt+Space` | Show or hide the launcher |
 | `Steam`, `Chrome`, or any app name | Search installed applications first |
 | `ext:zip`, `.zip`, `.mp4 video` | Search Everything by file extension |
+| `folder:*maven*`, `dir:*maven*` | Search only folders with `maven` in the name |
 | `g space exploration` | Open a Google search in the default browser |
 | `ob project roadmap` | Search Obsidian vaults |
 | `Ctrl+H` | Open committed query history |

@@ -691,6 +691,21 @@ fn extension_aliases_normalize_only_the_everything_query_prefix() {
 }
 
 #[test]
+fn directory_alias_normalizes_to_everything_folder_function() {
+    assert_eq!(normalize_everything_query("maven"), "maven");
+    assert_eq!(normalize_everything_query("*maven*"), "*maven*");
+    assert_eq!(normalize_everything_query("dir:*maven*"), "folder:*maven*");
+    assert_eq!(
+        normalize_everything_query(" DIR:*maven* "),
+        "folder:*maven*"
+    );
+    assert_eq!(
+        normalize_everything_query("folder:*maven*"),
+        "folder:*maven*"
+    );
+}
+
+#[test]
 fn one_pair_of_quotes_around_a_path_is_dropped_and_nothing_else_is() {
     // Everything 把引号字符本身当作文件名的一部分，带引号的路径会搜不到任何东西；
     // 只有当内部确实是 Windows 路径时才去掉这一层包装。
