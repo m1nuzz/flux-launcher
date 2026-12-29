@@ -61,9 +61,12 @@ impl SearchResult {
     /// Lower sort key means a result is more useful for the current query.
     /// Applications deliberately outrank indexed files and folders.
     pub fn relevance(&self, query: &str) -> (u8, u8, String) {
+        if self.id.starts_with("system-command:") {
+            return (0, 0, normalize(&self.title));
+        }
         let (priority, _, provider_tier, title_tier, title) = self.priority_relevance(query, &[]);
         debug_assert_eq!(priority, 1);
-        (provider_tier, title_tier, title)
+        (provider_tier.saturating_add(1), title_tier, title)
     }
 
     fn priority_relevance(
@@ -103,13 +106,14 @@ impl SearchResult {
             && matches!(query.as_str(), "cmd" | "command prompt" | "command line"))
             || (self.id == "system:powershell"
                 && matches!(query.as_str(), "powershell" | "pwsh" | "power shell"));
+        let system_command = self.id.starts_with("system-command:");
         (
-            if exact_calculator || exact_shell_command {
+            if exact_calculator || exact_shell_command || system_command {
                 0
             } else {
                 priority.map_or(1, |_| 0)
             },
-            if exact_calculator || exact_shell_command {
+            if exact_calculator || exact_shell_command || system_command {
                 0
             } else {
                 priority.unwrap_or_default()
