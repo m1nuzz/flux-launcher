@@ -72,10 +72,10 @@ impl BuiltinProvider for CalculatorProvider {
         {
             return Vec::new();
         }
-        let Ok(value) = evaluate_expression(expression) else {
+        let Ok(value) = parse_calculator_expression(expression) else {
             return Vec::new();
         };
-        let formatted = format_calculator_value(value);
+        let formatted = format_calculator_value_with_precision(value.value, value.decimal_places);
         vec![BuiltinResult {
             result: SearchResult {
                 id: String::from("builtin:calculator"),
@@ -91,25 +91,39 @@ impl BuiltinProvider for CalculatorProvider {
 }
 
 const CALCULATOR_MAX_QUERY_LENGTH: usize = 128;
+const CALCULATOR_MAX_DECIMAL_PLACES: usize = 12;
 
 fn is_calculator_operator(character: char) -> bool {
     matches!(character, '+' | '-' | '*' | '/' | '%' | '^' | '(' | ')')
 }
 
+#[cfg(test)]
 fn evaluate_expression(expression: &str) -> Result<f64, ()> {
-    let mut parser = CalculatorParser::new(expression);
-    let value = parser.parse_expression()?;
-    if parser.has_remaining_input() || !value.is_finite() {
-        return Err(());
-    }
-    Ok(if value == 0.0 { 0.0 } else { value })
+    parse_calculator_expression(expression).map(|value| value.value)
 }
 
+fn parse_calculator_expression(expression: &str) -> Result<CalculatorNumber, ()> {
+    let mut parser = CalculatorParser::new(expression);
+    let value = parser.parse_expression()?;
+    if parser.has_remaining_input() || !value.value.is_finite() {
+        return Err(());
+    }
+    Ok(CalculatorNumber {
+        value: if value.value == 0.0 { 0.0 } else { value.value },
+        decimal_places: value.decimal_places,
+    })
+}
+
+#[cfg(test)]
 fn format_calculator_value(value: f64) -> String {
+    format_calculator_value_with_precision(value, CALCULATOR_MAX_DECIMAL_PLACES)
+}
+
+fn format_calculator_value_with_precision(value: f64, decimal_places: usize) -> String {
     if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_991.0 {
         return format!("{}", value as i64);
     }
-    let mut formatted = format!("{value:.12}");
+    let mut formatted = format!("{value:.decimal_places$}");
     while formatted.ends_with('0') {
         formatted.pop();
     }
@@ -117,6 +131,12 @@ fn format_calculator_value(value: f64) -> String {
         formatted.pop();
     }
     formatted
+}
+
+#[derive(Clone, Copy)]
+struct CalculatorNumber {
+    value: f64,
+    decimal_places: usize,
 }
 
 struct CalculatorParser {
@@ -132,70 +152,96 @@ impl CalculatorParser {
         }
     }
 
-    fn parse_expression(&mut self) -> Result<f64, ()> {
+    fn parse_expression(&mut self) -> Result<CalculatorNumber, ()> {
         self.parse_add_subtract()
     }
 
-    fn parse_add_subtract(&mut self) -> Result<f64, ()> {
+    fn parse_add_subtract(&mut self) -> Result<CalculatorNumber, ()> {
         let mut value = self.parse_multiply_divide()?;
         loop {
             if self.consume('+') {
-                value += self.parse_multiply_divide()?;
+                let right = self.parse_multiply_divide()?;
+                value.value += right.value;
+                value.decimal_places = value.decimal_places.max(right.decimal_places);
             } else if self.consume('-') {
-                value -= self.parse_multiply_divide()?;
+                let right = self.parse_multiply_divide()?;
+                value.value -= right.value;
+                value.decimal_places = value.decimal_places.max(right.decimal_places);
             } else {
                 return Ok(value);
             }
         }
     }
 
-    fn parse_multiply_divide(&mut self) -> Result<f64, ()> {
+    fn parse_multiply_divide(&mut self) -> Result<CalculatorNumber, ()> {
         let mut value = self.parse_unary()?;
         loop {
             if self.consume('*') {
-                value *= self.parse_unary()?;
+                let right = self.parse_unary()?;
+                value.value *= right.value;
+                value.decimal_places = value
+                    .decimal_places
+                    .saturating_add(right.decimal_places)
+                    .min(CALCULATOR_MAX_DECIMAL_PLACES);
             } else if self.consume('/') {
                 let divisor = self.parse_unary()?;
-                if divisor == 0.0 {
+                if divisor.value == 0.0 {
                     return Err(());
                 }
-                value /= divisor;
+                value.value /= divisor.value;
+                value.decimal_places = CALCULATOR_MAX_DECIMAL_PLACES;
             } else if self.consume('%') {
                 let divisor = self.parse_unary()?;
-                if divisor == 0.0 {
+                if divisor.value == 0.0 {
                     return Err(());
                 }
-                value %= divisor;
+                value.value %= divisor.value;
+                value.decimal_places = value.decimal_places.max(divisor.decimal_places);
             } else {
                 return Ok(value);
             }
         }
     }
 
-    fn parse_unary(&mut self) -> Result<f64, ()> {
+    fn parse_unary(&mut self) -> Result<CalculatorNumber, ()> {
         if self.consume('+') {
             return self.parse_unary();
         }
         if self.consume('-') {
-            return Ok(-self.parse_unary()?);
+            let mut value = self.parse_unary()?;
+            value.value = -value.value;
+            return Ok(value);
         }
         self.parse_power()
     }
 
-    fn parse_power(&mut self) -> Result<f64, ()> {
+    fn parse_power(&mut self) -> Result<CalculatorNumber, ()> {
         let base = self.parse_primary()?;
         if self.consume('^') {
             let exponent = self.parse_unary()?;
-            let value = base.powf(exponent);
+            let value = base.value.powf(exponent.value);
             if !value.is_finite() {
                 return Err(());
             }
-            return Ok(value);
+            let decimal_places = if exponent.value >= 0.0
+                && exponent.value.fract() == 0.0
+                && exponent.value <= CALCULATOR_MAX_DECIMAL_PLACES as f64
+            {
+                base.decimal_places
+                    .saturating_mul(exponent.value as usize)
+                    .min(CALCULATOR_MAX_DECIMAL_PLACES)
+            } else {
+                CALCULATOR_MAX_DECIMAL_PLACES
+            };
+            return Ok(CalculatorNumber {
+                value,
+                decimal_places,
+            });
         }
         Ok(base)
     }
 
-    fn parse_primary(&mut self) -> Result<f64, ()> {
+    fn parse_primary(&mut self) -> Result<CalculatorNumber, ()> {
         self.skip_whitespace();
         if self.consume('(') {
             let value = self.parse_add_subtract()?;
@@ -207,15 +253,21 @@ impl CalculatorParser {
         let start = self.position;
         let mut digits = 0_usize;
         let mut dots = 0_usize;
+        let mut decimal_places = 0_usize;
+        let mut after_decimal_point = false;
         while let Some(character) = self.characters.get(self.position).copied() {
             if character.is_ascii_digit() {
                 digits += 1;
+                if after_decimal_point {
+                    decimal_places += 1;
+                }
                 self.position += 1;
             } else if character == '.' {
                 dots += 1;
                 if dots > 1 {
                     return Err(());
                 }
+                after_decimal_point = true;
                 self.position += 1;
             } else {
                 break;
@@ -224,11 +276,15 @@ impl CalculatorParser {
         if digits == 0 {
             return Err(());
         }
-        self.characters[start..self.position]
+        let value = self.characters[start..self.position]
             .iter()
             .collect::<String>()
             .parse::<f64>()
-            .map_err(|_| ())
+            .map_err(|_| ())?;
+        Ok(CalculatorNumber {
+            value,
+            decimal_places: decimal_places.min(CALCULATOR_MAX_DECIMAL_PLACES),
+        })
     }
 
     fn consume(&mut self, expected: char) -> bool {
@@ -930,6 +986,15 @@ mod tests {
             system_commands_enabled: false,
         });
         assert_eq!(results[0].result.title, "= 0");
+    }
+
+    #[test]
+    fn calculator_decimal_results_hide_binary_float_tail() {
+        let negative = CalculatorProvider.query(&test_query("48096.89-48311.23"));
+        assert_eq!(negative[0].result.title, "= -214.34");
+
+        let positive = CalculatorProvider.query(&test_query("48096.89-8311.23"));
+        assert_eq!(positive[0].result.title, "= 39785.66");
     }
 
     #[test]
