@@ -86,6 +86,7 @@ impl ApplicationCatalog {
                 collect_files(&root, 0, &mut candidates);
             }
             collect_app_paths(&mut candidates);
+            collect_packaged_apps(&mut candidates);
         }
 
         let mut entries = merge_catalog_candidates(candidates);
@@ -569,6 +570,95 @@ fn application_result(path: PathBuf, source: &str) -> Option<SearchResult> {
     })
 }
 
+fn packaged_application_result(title: &str, user_model_id: &str) -> Option<SearchResult> {
+    let title = title.trim();
+    let user_model_id = user_model_id.trim();
+    if title.is_empty() || !user_model_id.contains('!') {
+        return None;
+    }
+    let target = format!("shell:AppsFolder\\{user_model_id}");
+    let id = canonical_application_id(&target)
+        .unwrap_or_else(|| format!("application:app-model-id:{}", normalize(user_model_id)));
+    Some(SearchResult {
+        id,
+        title: title.to_owned(),
+        subtitle: String::from("Application • Start Menu"),
+        kind: ResultKind::Application,
+        source: ResultSource::ApplicationCatalog,
+        target: Some(target),
+    })
+}
+
+#[cfg(windows)]
+fn collect_packaged_apps(candidates: &mut Vec<SearchResult>) {
+    use windows::core::{w, Interface};
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName,
+        SIGDN_NORMALDISPLAY,
+    };
+
+    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
+        return;
+    }
+    let results = (|| unsafe {
+        let apps_folder: IShellItem =
+            SHCreateItemFromParsingName(w!("shell:AppsFolder"), None::<&IBindCtx>).ok()?;
+        let items: IEnumShellItems = apps_folder
+            .BindToHandler(None::<&IBindCtx>, &BHID_EnumItems)
+            .ok()?;
+        let mut results = Vec::new();
+        loop {
+            if candidates.len() + results.len() >= MAX_CATALOG_ENTRIES {
+                break;
+            }
+            let mut next = [None];
+            let mut fetched = 0;
+            if items.Next(&mut next, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = next[0].take() else {
+                continue;
+            };
+            let Ok(display_name) = item.GetDisplayName(SIGDN_NORMALDISPLAY) else {
+                continue;
+            };
+            let Some(title) = copy_shell_string(display_name) else {
+                continue;
+            };
+            let Ok(item) = item.cast::<IShellItem2>() else {
+                continue;
+            };
+            let Ok(user_model_id) = item.GetString(&PKEY_AppUserModel_ID) else {
+                continue;
+            };
+            let Some(user_model_id) = copy_shell_string(user_model_id) else {
+                continue;
+            };
+            if let Some(result) = packaged_application_result(&title, &user_model_id) {
+                results.push(result);
+            }
+        }
+        Some(results)
+    })();
+    unsafe { CoUninitialize() };
+    if let Some(results) = results {
+        candidates.extend(results);
+    }
+}
+
+#[cfg(windows)]
+fn copy_shell_string(value: windows::core::PWSTR) -> Option<String> {
+    let result = unsafe { value.to_string().ok() };
+    unsafe {
+        windows::Win32::System::Com::CoTaskMemFree(Some(value.0.cast_const().cast()));
+    }
+    result
+}
+
 #[cfg(windows)]
 fn collect_app_paths(candidates: &mut Vec<SearchResult>) {
     use windows::core::{w, PCWSTR, PWSTR};
@@ -705,7 +795,7 @@ mod tests {
         application_matches_query, canonical_application_id, canonical_application_key,
         canonical_target_key, canonical_target_key_cached, expand_percent_variables,
         extract_executable_target, is_executable_target, merge_catalog_candidates,
-        ApplicationCatalog,
+        packaged_application_result, ApplicationCatalog,
     };
     use flux_core::{ResultKind, ResultSource, SearchResult};
 
@@ -721,6 +811,56 @@ mod tests {
             second.as_deref(),
             Some("c:\\program files\\google\\chrome\\chrome.exe")
         );
+    }
+
+    #[test]
+    fn packaged_application_result_uses_aumid_activation_target() {
+        let result = packaged_application_result(
+            " TranslucentTB ",
+            "28017CharlesMilette.TranslucentTB_v826wp6bftszj!TranslucentTB",
+        )
+        .unwrap();
+
+        assert_eq!(result.title, "TranslucentTB");
+        assert_eq!(
+            result.target.as_deref(),
+            Some("shell:AppsFolder\\28017CharlesMilette.TranslucentTB_v826wp6bftszj!TranslucentTB")
+        );
+        assert_eq!(result.kind, ResultKind::Application);
+        assert_eq!(result.source, ResultSource::ApplicationCatalog);
+    }
+
+    #[test]
+    fn packaged_application_result_rejects_missing_aumid() {
+        assert!(packaged_application_result("TranslucentTB", "").is_none());
+        assert!(packaged_application_result("TranslucentTB", "TranslucentTB.exe").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apps_folder_catalog_returns_aumid_targets() {
+        let mut results = Vec::new();
+        super::collect_packaged_apps(&mut results);
+        for result in &results {
+            let target = result.target.as_deref().unwrap_or_default();
+            assert!(
+                target.starts_with("shell:AppsFolder\\"),
+                "packaged app targets must use the AppsFolder namespace: {target}"
+            );
+        }
+
+        if let Ok(expected_user_model_id) = std::env::var("FLUX_TEST_PACKAGED_APP_AUMID") {
+            assert!(
+                results.iter().any(|result| {
+                    result.target.as_deref().is_some_and(|target| {
+                        target.eq_ignore_ascii_case(&format!(
+                            "shell:AppsFolder\\{expected_user_model_id}"
+                        ))
+                    })
+                }),
+                "AppsFolder catalog must return the registered package AUMID {expected_user_model_id}"
+            );
+        }
     }
 
     #[test]

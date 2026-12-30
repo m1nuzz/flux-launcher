@@ -1,13 +1,13 @@
 # MSIX 应用启动验证
 
-Windows 视觉 smoke workflow 提供 `translucent_tb_launch_smoke` 输入。启用后，runner 从 winget 安装 TranslucentTB，读取已注册的 AUMID 和包清单中的可执行文件名。`capture-mica.ps1` 会在当前用户 Start Menu 建立一个临时快捷方式，目标是 `explorer.exe shell:AppsFolder\<AUMID>`，用搜索框和 Enter 验证 packaged app 激活：
+Windows 视觉 smoke workflow 提供 `translucent_tb_launch_smoke` 输入。启用后，runner 从 winget 安装 TranslucentTB 并读取其 AUMID。Flux 枚举 Windows `shell:AppsFolder` namespace，把 MSIX 应用加入应用目录，结果目标为 `shell:AppsFolder\<AUMID>`；Enter 通过 `IApplicationActivationManager::ActivateApplication` 激活应用，不直接执行 `WindowsApps` 内的包路径。
 
-1. Flux 搜索结果包含与 AUMID 对应的应用快捷方式；
+1. Flux 应用目录返回与安装 AUMID 对应的 AppsFolder 结果；
 2. 测试前目标进程未运行；
 3. 对 Flux 搜索框发送 Enter 后，出现新的包进程；
 4. 启动器按既有行为隐藏，并保留 launch trace 作为失败证据。
 
-同一脚本 smoke 可用于其他已安装的 MSIX 应用：传入 `PackagedAppQuery`、`PackagedAppUserModelId` 和 `PackagedAppProcessName`。应用必须注册到当前用户的 Start Apps，目标进程应在测试前退出。脚本会在退出时移除自己的临时快捷方式目录。
+同一脚本 smoke 可用于其他已安装的 MSIX 应用：传入 `PackagedAppQuery`、`PackagedAppUserModelId` 和 `PackagedAppProcessName`。应用必须注册到当前用户的 Start Apps，目标进程应在测试前退出。测试断言搜索结果目标精确匹配 AUMID 激活目标，然后从 Flux 按 Enter 并确认出现新进程。
 
 本机 Calculator 验证示例：
 
@@ -25,4 +25,4 @@ gh workflow run windows-visual-smoke.yml --ref <已推送分支> -f translucent_
 
 ## 远程验证结果
 
-2026-12-30，Windows 视觉 smoke workflow run [52663076926](https://github.com/lvxingqi/flux-launcher-cn/actions/runs/52663076926) 在包含当前 `main` 的验证提交 `2b72e7ac9ef51c06d85a26e022d77c1f31994841` 上通过。runner 安装 `CharlesMilette.TranslucentTB`，注册 AUMID `28017CharlesMilette.TranslucentTB_v826wp6bftszj!TranslucentTB`；Flux 搜索命中临时 `.lnk` 后发送 Enter，检测到新建 TranslucentTB 进程，启动器随后恢复。`mica-smoke` artifact 已上传。对应 CI run [52663075242](https://github.com/lvxingqi/flux-launcher-cn/actions/runs/52663075242) 也通过。
+2026-12-30，Windows 视觉 smoke workflow run [52663076926](https://github.com/lvxingqi/flux-launcher-cn/actions/runs/52663076926) 只验证了合成 `.lnk` 中转到 `explorer.exe shell:AppsFolder\<AUMID>` 的启动路径。后续本机手测发现产品目录仍未把 AppsFolder 项作为搜索结果，原 smoke 不能代表真实搜索目录路径。该记录只作为历史证据；修复 AppsFolder 发现后需重新运行 smoke。

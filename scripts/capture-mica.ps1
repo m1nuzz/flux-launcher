@@ -626,7 +626,6 @@ $folderFixtureRoot = Join-Path $env:TEMP $folderFixtureName
 New-Item -ItemType Directory -Force -Path $folderFixtureRoot | Out-Null
 $compactFixtureTarget = Join-Path $env:TEMP ("FluxLauncherCompactAppFixture_{0}.cmd" -f $PID)
 Set-Content -Encoding ascii -Path $compactFixtureTarget -Value "@echo off`r`nexit /b 0"
-$packagedAppFixtureRoot = $null
 $compactAppProbePath = Join-Path $OutputDirectory "compact-application-probe.log"
 Remove-Item $compactAppProbePath -Force -ErrorAction SilentlyContinue
 $iconProbePath = Join-Path $OutputDirectory "icon-probe.log"
@@ -669,18 +668,6 @@ $wabFixtureNames = @(
 )
 $shortcutShell = New-Object -ComObject WScript.Shell
 $absoluteExecutable = [System.IO.Path]::GetFullPath($Executable)
-if ($PackagedAppLaunchSmoke) {
-    $packagedAppFixtureRoot = Join-Path $env:APPDATA ("Microsoft\Windows\Start Menu\Programs\Flux Packaged App Smoke-{0}" -f $PID)
-    New-Item -ItemType Directory -Force -Path $packagedAppFixtureRoot | Out-Null
-    $safePackagedAppQuery = $PackagedAppQuery -replace '[<>:"/\\|?*]', "_"
-    $packagedAppShortcutPath = Join-Path $packagedAppFixtureRoot ("{0}.lnk" -f $safePackagedAppQuery)
-    $packagedAppShortcut = $shortcutShell.CreateShortcut($packagedAppShortcutPath)
-    $packagedAppShortcut.TargetPath = Join-Path $env:WINDIR "explorer.exe"
-    $packagedAppShortcut.Arguments = "shell:AppsFolder\$PackagedAppUserModelId"
-    $packagedAppShortcut.WorkingDirectory = $env:WINDIR
-    $packagedAppShortcut.Description = "Packaged app Enter launch smoke fixture for $PackagedAppUserModelId"
-    $packagedAppShortcut.Save()
-}
 foreach ($fixtureName in $wabFixtureNames) {
     $shortcut = $shortcutShell.CreateShortcut((Join-Path $wabFixtureRoot $fixtureName))
     if ($fixtureName -eq "LM Studio.lnk") {
@@ -2302,10 +2289,9 @@ try {
                 Start-Sleep -Milliseconds 100
             }
         }
-        if (!$packagedAppTarget -or
-            [System.IO.Path]::GetExtension($packagedAppTarget) -ine ".lnk" -or
-            !(Test-Path -LiteralPath $packagedAppTarget -PathType Leaf)) {
-            throw "Packaged app was not returned as an existing Start Menu shortcut by Flux. query=$PackagedAppQuery, aumid=$PackagedAppUserModelId, target=$packagedAppTarget, probe=$compactAppProbePath"
+        $expectedPackagedAppTarget = "shell:AppsFolder\$PackagedAppUserModelId"
+        if (!$packagedAppTarget -or $packagedAppTarget -ine $expectedPackagedAppTarget) {
+            throw "Packaged app was not returned by Flux's AppsFolder catalog with an AUMID launch target. query=$PackagedAppQuery, aumid=$PackagedAppUserModelId, target=$packagedAppTarget, expected=$expectedPackagedAppTarget, probe=$compactAppProbePath"
         }
         $packagedAppProcessIdsBefore = @(
             Get-Process -Name $PackagedAppProcessName -ErrorAction SilentlyContinue |
@@ -3443,9 +3429,6 @@ finally {
     }
     if (Test-Path $wabFixtureRoot) {
         Remove-Item -Recurse -Force $wabFixtureRoot
-    }
-    if ($packagedAppFixtureRoot -and (Test-Path -LiteralPath $packagedAppFixtureRoot)) {
-        Remove-Item -LiteralPath $packagedAppFixtureRoot -Recurse -Force
     }
     if (Test-Path $folderFixtureRoot) {
         Remove-Item -Recurse -Force $folderFixtureRoot

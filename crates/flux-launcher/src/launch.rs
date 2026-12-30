@@ -37,7 +37,11 @@ pub fn trace_launch_event(event: &str) {
 
 #[cfg(windows)]
 pub fn open_path(path: &str) -> bool {
-    shell_execute("open", path, None)
+    if let Some(user_model_id) = packaged_app_user_model_id(path) {
+        activate_packaged_app(user_model_id)
+    } else {
+        shell_execute("open", path, None)
+    }
 }
 
 /// Schedule a shell launch without blocking the launcher UI thread.
@@ -245,6 +249,72 @@ pub fn open_path(_path: &str) -> bool {
     false
 }
 
+fn packaged_app_user_model_id(target: &str) -> Option<&str> {
+    const PREFIX: &str = "shell:AppsFolder\\";
+    let (prefix, user_model_id) = target.split_at_checked(PREFIX.len())?;
+    (prefix.eq_ignore_ascii_case(PREFIX) && user_model_id.contains('!'))
+        .then_some(user_model_id)
+        .filter(|user_model_id| !user_model_id.trim().is_empty())
+}
+
+#[cfg(windows)]
+fn activate_packaged_app(user_model_id: &str) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
+    use windows::Win32::UI::Shell::{
+        ApplicationActivationManager, IApplicationActivationManager, AO_NONE,
+    };
+
+    let com_apartment = match ShellComApartment::initialize() {
+        Ok(apartment) => apartment,
+        Err(error) if error.code() == RPC_E_CHANGED_MODE => ShellComApartment {
+            uninitialize_on_drop: false,
+        },
+        Err(error) => {
+            trace_launch_event(&format!(
+                "packaged-app-com-init-failed:{:08X}",
+                error.code().0 as u32
+            ));
+            return false;
+        }
+    };
+    let user_model_id = user_model_id
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    trace_launch_event("packaged-app-activation-start");
+    let manager: windows::core::Result<IApplicationActivationManager> =
+        unsafe { CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) };
+    let activation = match manager {
+        Ok(manager) => unsafe {
+            manager.ActivateApplication(PCWSTR(user_model_id.as_ptr()), PCWSTR::null(), AO_NONE)
+        },
+        Err(error) => Err(error),
+    };
+    let result = match activation {
+        Ok(process_id) => {
+            trace_launch_event("process-created");
+            trace_launch_event(&format!("packaged-app-activated:{process_id}"));
+            true
+        }
+        Err(error) => {
+            trace_launch_event(&format!(
+                "packaged-app-activation-failed:{:08X}",
+                error.code().0 as u32
+            ));
+            false
+        }
+    };
+    drop(com_apartment);
+    result
+}
+
+#[cfg(not(windows))]
+fn activate_packaged_app(_user_model_id: &str) -> bool {
+    false
+}
+
 fn clean_shell_target(path: &str) -> PathBuf {
     let trimmed = path.trim();
     let unquoted = trimmed
@@ -332,7 +402,10 @@ fn sanitize_profile_detail(detail: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_shell_target, sanitize_profile_detail, write_query_profile_line};
+    use super::{
+        clean_shell_target, packaged_app_user_model_id, sanitize_profile_detail,
+        write_query_profile_line,
+    };
 
     #[cfg(windows)]
     #[test]
@@ -347,6 +420,21 @@ mod tests {
         assert_eq!(
             clean_shell_target(r#"  "C:\Users\m1nus\Music Pack"  "#),
             std::path::PathBuf::from(r"C:\Users\m1nus\Music Pack")
+        );
+    }
+
+    #[test]
+    fn packaged_app_target_extracts_aumid_case_insensitively() {
+        assert_eq!(
+            packaged_app_user_model_id(
+                r"SHELL:APPSFOLDER\28017CharlesMilette.TranslucentTB_v826wp6bftszj!TranslucentTB"
+            ),
+            Some("28017CharlesMilette.TranslucentTB_v826wp6bftszj!TranslucentTB")
+        );
+        assert_eq!(packaged_app_user_model_id("C:\\Apps\\example.exe"), None);
+        assert_eq!(
+            packaged_app_user_model_id(r"shell:AppsFolder\not-an-aumid"),
+            None
         );
     }
 
