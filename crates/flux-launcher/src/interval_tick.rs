@@ -315,7 +315,7 @@ pub(crate) fn register_interval(
     let mut slow_sent_sequence: u64 = 0;
     let mut path_probe_sent_sequence: u64 = 0;
     let mut last_fitted_height: i32 = 0;
-    let mut last_history_mode = false;
+    let mut history_latch = HistoryModeLatch::default();
     let visual_preview_process = visual_preview_slot;
     let visual_preview_for_frame = Rc::clone(&visual_preview_process);
     let mut last_visual_preview_request: Option<(u16, u16)> = None;
@@ -824,14 +824,13 @@ pub(crate) fn register_interval(
         let next_query = query_for_interval.get();
         let now_ms = search_clock.elapsed().as_millis() as u64;
         let history_active = history_mode_for_interval.get();
-        if last_history_mode && !history_active {
+        if history_latch.observe(history_active) {
             // The Ctrl+H list was just closed by a recall or a click. The rows
             // on screen are history rows and belong to no search generation, so
             // the current query's list is owed again even when the recalled
             // text is identical to the one already in the field.
             providers_for_interval.borrow_mut().pending_publish = true;
         }
-        last_history_mode = history_active;
         let auto_enable_now = settings_for_interval_geometry
             .read()
             .map(|settings| settings.auto_enable_everything)
@@ -1062,9 +1061,7 @@ pub(crate) fn register_interval(
             // A worker that never answers the debounced request must not hold
             // a pinned recall forever: once the debounce plus the plugin
             // budget have passed, the pinned-row hold stops waiting for it.
-            if now_ms.saturating_sub(last_query_change_ms)
-                >= SLOW_PROVIDER_DEBOUNCE_MS + PLUGIN_PUBLISH_GATE_MS
-            {
+            if slow_provider_flags_expired(now_ms, last_query_change_ms) {
                 providers.slow_plugins_pending = false;
                 providers.slow_native_plugins_pending = false;
             }
@@ -1076,13 +1073,15 @@ pub(crate) fn register_interval(
                 providers.path_probe_budget_spent(now_ms) && providers.core_ready();
             let plugin_gate_opened =
                 providers.plugins_budget_spent(now_ms) && providers.core_ready();
-            if !history_active
-                && ((providers.pending_publish
-                    && providers.core_ready()
-                    && (query_is_quiet || providers.everything_local_exact))
-                    || probe_gate_opened
-                    || plugin_gate_opened)
-            {
+            if tick_publish_due(
+                history_active,
+                providers.pending_publish,
+                providers.core_ready(),
+                query_is_quiet,
+                providers.everything_local_exact,
+                probe_gate_opened,
+                plugin_gate_opened,
+            ) {
                 let priority_ids = priorities_for_interval
                     .get()
                     .into_iter()
@@ -1151,7 +1150,7 @@ pub(crate) fn register_interval(
             return;
         }
         let mut window_hit_status: Option<String> = None;
-        if history_active {
+        if history_latch.close_on_query_change(history_active) {
             // A keystroke that replaces the Ctrl+H list starts a new search
             // generation: the row picked while walking the history is not a
             // pinned choice for this query, and keeping it touched would make
@@ -1161,9 +1160,6 @@ pub(crate) fn register_interval(
             selected_id.set(String::new());
         }
         history_mode_for_interval.set(false);
-        // The close is handled in this tick already: the next tick must not
-        // read the old `last_history_mode` as a fresh true -> false transition.
-        last_history_mode = false;
         show_results_for_interval.set(has_query);
         sequence = sequence.wrapping_add(1);
         sequence_for_interval.set(sequence);
@@ -1598,11 +1594,60 @@ pub(crate) fn everything_catch_up_retry_due(
         && !deferred_pending
 }
 
+/// Tracks the Ctrl+H list edge across interval ticks. Closing that list by a
+/// recall or click means the visible rows belong to no search generation, so
+/// the current query's list must be published again even when the recalled text
+/// equals the field. `close_on_query_change` consumes the close so the next
+/// tick cannot read the old edge a second time.
+#[derive(Default)]
+struct HistoryModeLatch {
+    last_active: bool,
+}
+
+impl HistoryModeLatch {
+    fn observe(&mut self, active: bool) -> bool {
+        let closed = self.last_active && !active;
+        self.last_active = active;
+        closed
+    }
+
+    fn close_on_query_change(&mut self, was_active: bool) -> bool {
+        self.last_active = false;
+        was_active
+    }
+}
+
+/// The tick must not publish while the Ctrl+H list owns the screen, even if a
+/// budget or a pending publish is due.
+#[allow(clippy::too_many_arguments)]
+fn tick_publish_due(
+    history_active: bool,
+    pending_publish: bool,
+    core_ready: bool,
+    query_is_quiet: bool,
+    everything_local_exact: bool,
+    probe_gate_opened: bool,
+    plugin_gate_opened: bool,
+) -> bool {
+    !history_active
+        && ((pending_publish && core_ready && (query_is_quiet || everything_local_exact))
+            || probe_gate_opened
+            || plugin_gate_opened)
+}
+
+/// A debounced slow provider request that never answers must not hold a pinned
+/// recall forever: the wait ends once the debounce plus the plugin budget pass.
+fn slow_provider_flags_expired(now_ms: u64, last_query_change_ms: u64) -> bool {
+    now_ms.saturating_sub(last_query_change_ms)
+        >= SLOW_PROVIDER_DEBOUNCE_MS + PLUGIN_PUBLISH_GATE_MS
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         everything_catch_up_retry_due, everything_reenable_needs_request,
-        should_defer_everything_dispatch, slow_providers_due, PairFollow,
+        should_defer_everything_dispatch, slow_provider_flags_expired, slow_providers_due,
+        tick_publish_due, HistoryModeLatch, PairFollow,
     };
 
     #[test]
@@ -1694,6 +1739,74 @@ mod tests {
         assert!(slow_providers_due(1350, 1200, 1, 2, 150));
         // Clock warp saturates instead of underflowing.
         assert!(!slow_providers_due(100, 5000, 0, 1, 150));
+    }
+
+    #[test]
+    fn history_mode_latch_arms_republish_only_on_the_true_to_false_edge() {
+        let mut latch = HistoryModeLatch::default();
+        assert!(!latch.observe(false));
+        assert!(!latch.observe(true));
+        assert!(!latch.observe(true));
+        assert!(
+            latch.observe(false),
+            "closing the Ctrl+H list owes a publish"
+        );
+        assert!(!latch.observe(false), "a second tick must not re-arm");
+
+        latch.observe(true);
+        assert!(
+            latch.close_on_query_change(true),
+            "typing over the history list closes it in this tick"
+        );
+        assert!(
+            !latch.observe(false),
+            "the query-change close was consumed and must not double-fire"
+        );
+        assert!(!latch.close_on_query_change(false));
+        assert!(
+            !latch.observe(true),
+            "a fresh Ctrl+H opening is not a close"
+        );
+        assert!(latch.observe(false));
+    }
+
+    #[test]
+    fn history_mode_blocks_every_tick_publish_trigger() {
+        // Every trigger publishes when history is off.
+        assert!(tick_publish_due(
+            false, true, true, true, false, false, false
+        ));
+        assert!(tick_publish_due(
+            false, true, true, false, true, false, false
+        ));
+        assert!(tick_publish_due(
+            false, false, true, false, false, true, false
+        ));
+        assert!(tick_publish_due(
+            false, false, true, false, false, false, true
+        ));
+        // Not ready, too early, or no trigger: nothing to publish.
+        assert!(!tick_publish_due(
+            false, true, false, true, true, false, false
+        ));
+        assert!(!tick_publish_due(
+            false, true, true, false, false, false, false
+        ));
+        assert!(!tick_publish_due(
+            false, false, true, true, true, false, false
+        ));
+        // History owns the screen even if a budget or pending publish is due.
+        assert!(!tick_publish_due(true, true, true, true, true, true, true));
+    }
+
+    #[test]
+    fn slow_provider_hold_expires_after_the_debounce_and_plugin_budget() {
+        let budget = 150 + 450;
+        assert!(!slow_provider_flags_expired(1000 + budget - 1, 1000));
+        assert!(slow_provider_flags_expired(1000 + budget, 1000));
+        assert!(slow_provider_flags_expired(1000 + budget + 100, 1000));
+        // Clock warp saturates instead of underflowing.
+        assert!(!slow_provider_flags_expired(100, 5000));
     }
 
     /// The frame callback runs on the pointer event that selects Visual, one

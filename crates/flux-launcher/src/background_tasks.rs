@@ -207,7 +207,11 @@ pub(crate) fn spawn_application_pipeline(
         // hint follows it. A deferred commit for a different query and the
         // Ctrl+H list leave another query's rows and selected id on screen, and
         // neither refreshes the hint.
-        if published || providers.published_query == query_for_applications.get() {
+        if should_refresh_inline_completion(
+            published,
+            &providers.published_query,
+            &query_for_applications.get(),
+        ) {
             let ghost_selected = selected_id_for_applications.get();
             super::refresh_inline_completion(
                 inline_completion_for_applications,
@@ -638,4 +642,26 @@ pub(crate) fn spawn_native_pipeline(
         }
     });
     NativePluginWorker::spawn(native_sender)
+}
+
+/// The applications pipeline is the single writer of the ghost completion hint.
+/// Refresh it when this commit published, or when the screen already holds this
+/// query's rows (for instance after a `Publish::Now` settle). A deferred commit
+/// for another query, or the Ctrl+H list, leaves another query's rows and
+/// selected id on screen and must not change the hint.
+fn should_refresh_inline_completion(published: bool, published_query: &str, query: &str) -> bool {
+    published || published_query == query
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_refresh_inline_completion;
+
+    #[test]
+    fn ghost_completion_refreshes_only_for_the_visible_generation() {
+        assert!(should_refresh_inline_completion(true, "old", "orca"));
+        assert!(should_refresh_inline_completion(false, "orca", "orca"));
+        assert!(!should_refresh_inline_completion(false, "old", "orca"));
+        assert!(!should_refresh_inline_completion(false, "", "orca"));
+    }
 }

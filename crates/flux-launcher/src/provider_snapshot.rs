@@ -1951,62 +1951,72 @@ mod tests {
             source: ResultSource::Plugin,
             target: None,
         };
-        let mut providers = ProviderResults::default();
-        providers.reset(12, Vec::new(), true);
-        providers.applications = vec![application_row("application:orca", "Orca")];
-        providers.applications_ready = true;
-        // The indexer and applications have answered, so the snapshot looks
-        // complete, but the debounced plugin request for this generation has
-        // not been answered yet and the pin names a plugin row.
-        providers.everything_ready = true;
-        providers.slow_plugins_pending = true;
-        providers.published_query = String::from("or");
-        providers.published_providers = true;
-        providers.typing_active = false;
-        let results = signal(vec![file_row("everything:old")]);
-        let selected_id = signal(String::from("plugin:orca-note"));
-        let published = commit_provider_results(
-            &mut providers,
-            "orca",
-            &[],
-            selected_id,
-            signal(0_usize),
-            signal(true),
-            results,
-            signal(false),
-            Publish::DeferWhileTyping,
-        );
-        assert!(
-            !published,
-            "the slow plugin answer is still owed for the pinned row"
-        );
-        assert_eq!(selected_id.get(), "plugin:orca-note");
-        assert!(providers.pending_publish);
+        // Both debounced providers (Flow plugins and native plugins) can owe a
+        // pinned row; each flag must hold the publish until its answer lands.
+        for (slow_plugins, slow_native) in [(true, false), (false, true)] {
+            let mut providers = ProviderResults::default();
+            providers.reset(12, Vec::new(), true);
+            providers.applications = vec![application_row("application:orca", "Orca")];
+            providers.applications_ready = true;
+            // The indexer and applications have answered, so the snapshot looks
+            // complete, but the debounced plugin request for this generation has
+            // not been answered yet and the pin names a plugin row.
+            providers.everything_ready = true;
+            providers.slow_plugins_pending = slow_plugins;
+            providers.slow_native_plugins_pending = slow_native;
+            providers.published_query = String::from("or");
+            providers.published_providers = true;
+            providers.typing_active = false;
+            let results = signal(vec![file_row("everything:old")]);
+            let selected_id = signal(String::from("plugin:orca-note"));
+            let published = commit_provider_results(
+                &mut providers,
+                "orca",
+                &[],
+                selected_id,
+                signal(0_usize),
+                signal(true),
+                results,
+                signal(false),
+                Publish::DeferWhileTyping,
+            );
+            assert!(
+                !published,
+                "the slow plugin answer is still owed for the pinned row (plugins={slow_plugins} native={slow_native})"
+            );
+            assert_eq!(selected_id.get(), "plugin:orca-note");
+            assert!(providers.pending_publish);
 
-        providers.plugins = vec![plugin_row];
-        providers.slow_plugins_pending = false;
-        let published = commit_provider_results(
-            &mut providers,
-            "orca",
-            &[],
-            selected_id,
-            signal(0_usize),
-            signal(true),
-            results,
-            signal(false),
-            Publish::DeferWhileTyping,
-        );
-        assert!(published, "the plugin answer releases the pin");
-        assert!(
-            results.get().iter().any(|row| row.id == "plugin:orca-note"),
-            "the pinned plugin row is in the published list"
-        );
-        assert_eq!(
-            selected_id.get(),
-            "plugin:orca-note",
-            "the remembered selection stays on the plugin row"
-        );
-        assert!(!providers.pending_publish);
+            if slow_plugins {
+                providers.plugins = vec![plugin_row.clone()];
+            } else {
+                providers.native_plugins = vec![plugin_row.clone()];
+            }
+            providers.slow_plugins_pending = false;
+            providers.slow_native_plugins_pending = false;
+            let published = commit_provider_results(
+                &mut providers,
+                "orca",
+                &[],
+                selected_id,
+                signal(0_usize),
+                signal(true),
+                results,
+                signal(false),
+                Publish::DeferWhileTyping,
+            );
+            assert!(published, "the plugin answer releases the pin");
+            assert!(
+                results.get().iter().any(|row| row.id == "plugin:orca-note"),
+                "the pinned plugin row is in the published list"
+            );
+            assert_eq!(
+                selected_id.get(),
+                "plugin:orca-note",
+                "the remembered selection stays on the plugin row"
+            );
+            assert!(!providers.pending_publish);
+        }
     }
 
     #[test]

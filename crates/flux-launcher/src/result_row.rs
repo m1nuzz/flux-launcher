@@ -58,6 +58,36 @@ pub(crate) fn icon_target_for_path(target: &str) -> String {
     resolve_bare_executable_path(target).unwrap_or_else(|| target.to_owned())
 }
 
+/// Handles a click on a Ctrl+H history row. The clicked query replaces the
+/// field, history mode ends, and the stale selection pin is cleared so the
+/// search list's own top row becomes the highlight again. Returns false when
+/// the row is an ordinary result and the click belongs to the launch path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recall_history_row_click(
+    title: &str,
+    query: Signal<String>,
+    history_mode: Signal<bool>,
+    selection_touched: Signal<bool>,
+    selected_index: Signal<usize>,
+    selected_id: Signal<String>,
+    providers: &Rc<RefCell<ProviderResults>>,
+) -> bool {
+    if !history_mode.get() {
+        return false;
+    }
+    query.set(title.to_owned());
+    history_mode.set(false);
+    // The history list is gone, and the row picked from it is not a search
+    // result: the highlight must follow the search list's own top row rather
+    // than keep a history id as a pinned choice.
+    selection_touched.set(false);
+    selected_index.set(0);
+    selected_id.set(String::new());
+    // The search list is owed again; the tick publishes it.
+    providers.borrow_mut().pending_publish = true;
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn result_row(
     result: SearchResult,
@@ -215,17 +245,15 @@ pub(crate) fn result_row(
                 .align(Align::Center),
         )
         .on_click(move |ctx| {
-            if history_mode.get() {
-                query.set(title.clone());
-                history_mode.set(false);
-                // The history list is gone, and the row picked from it is not a
-                // search result: the highlight must follow the search list's
-                // own top row rather than keep a history id as a pinned choice.
-                selection_touched.set(false);
-                selected_index.set(0);
-                selected_id.set(String::new());
-                // The search list is owed again; the tick publishes it.
-                providers.borrow_mut().pending_publish = true;
+            if recall_history_row_click(
+                &title,
+                query,
+                history_mode,
+                selection_touched,
+                selected_index,
+                selected_id,
+                &providers,
+            ) {
                 return;
             }
             record_query_history(
@@ -304,6 +332,7 @@ mod tests {
     use super::*;
     use crate::provider_merge::normalize_built_in_executable_targets;
     use flux_core::{ResultKind, ResultSource};
+    use windui::signal::signal;
 
     #[test]
     fn icon_target_preserves_explicit_paths_and_resolves_bare_names_on_windows() {
@@ -336,5 +365,44 @@ mod tests {
         let target = results[0].target.as_deref().unwrap().to_ascii_lowercase();
         assert!(target.ends_with(r"\powershell.exe"));
         assert!(target.contains(r"\windowspowershell\"));
+    }
+
+    #[test]
+    fn clicking_a_history_row_clears_the_pin_and_arms_republish() {
+        let query = signal(String::from("old"));
+        let history_mode = signal(true);
+        let selection_touched = signal(true);
+        let selected_index = signal(3_usize);
+        let selected_id = signal(String::from("history:old"));
+        let providers = Rc::new(RefCell::new(ProviderResults::default()));
+
+        assert!(recall_history_row_click(
+            "orca",
+            query,
+            history_mode,
+            selection_touched,
+            selected_index,
+            selected_id,
+            &providers,
+        ));
+        assert_eq!(query.get(), "orca");
+        assert!(!history_mode.get());
+        assert!(!selection_touched.get());
+        assert_eq!(selected_index.get(), 0);
+        assert!(selected_id.get().is_empty());
+        assert!(providers.borrow().pending_publish);
+
+        // An ordinary result row still goes to the launch path untouched.
+        let other_providers = Rc::new(RefCell::new(ProviderResults::default()));
+        assert!(!recall_history_row_click(
+            "orca",
+            query,
+            history_mode,
+            selection_touched,
+            selected_index,
+            selected_id,
+            &other_providers,
+        ));
+        assert!(!other_providers.borrow().pending_publish);
     }
 }
