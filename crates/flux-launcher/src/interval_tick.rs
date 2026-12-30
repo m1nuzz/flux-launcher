@@ -1151,6 +1151,9 @@ pub(crate) fn register_interval(
             selected_id.set(String::new());
         }
         history_mode_for_interval.set(false);
+        // The close is handled in this tick already: the next tick must not
+        // read the old `last_history_mode` as a fresh true -> false transition.
+        last_history_mode = false;
         show_results_for_interval.set(has_query);
         sequence = sequence.wrapping_add(1);
         sequence_for_interval.set(sequence);

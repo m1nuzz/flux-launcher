@@ -224,6 +224,8 @@ pub(crate) fn result_row(
                 selection_touched.set(false);
                 selected_index.set(0);
                 selected_id.set(String::new());
+                // The search list is owed again; the tick publishes it.
+                providers.borrow_mut().pending_publish = true;
                 return;
             }
             record_query_history(

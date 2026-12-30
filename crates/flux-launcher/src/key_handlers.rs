@@ -286,6 +286,14 @@ pub(crate) fn register_key_handlers(
                 results_for_keys,
                 history_mode_for_keys,
             );
+            if providers_for_keys.borrow().published_query != query {
+                // The settle held its snapshot back (a pinned row or the
+                // calculator answer is still owed), so the rows on screen still
+                // belong to an earlier query. Acting on them would launch that
+                // query's row: consume the key and let the next press act on
+                // the settled list.
+                return true;
+            }
             current_results = results_for_keys.get();
             let complete = providers_for_keys.borrow().snapshot_is_complete();
             super::paint_trace::note(
@@ -410,6 +418,9 @@ pub(crate) fn register_key_handlers(
                 selected_id_for_keys,
                 selection_touched_for_keys,
             );
+            // The recalled query's search list is owed again: the history rows
+            // on screen belong to no search generation.
+            providers_for_keys.borrow_mut().pending_publish = true;
             // The recalled query starts a new list at its first row (see
             // `ScrollTopAnchor`), but a query recalled twice in a row keeps the
             // same list - the restored row still has to be shown.
@@ -441,6 +452,7 @@ pub(crate) fn register_key_handlers(
                     selected_id_for_keys,
                     selection_touched_for_keys,
                 );
+                providers_for_keys.borrow_mut().pending_publish = true;
                 request_scroll(scroll_request_for_keys);
                 request_viewport_reset(viewport_reset_for_keys);
                 return true;
@@ -514,6 +526,7 @@ pub(crate) fn register_key_handlers(
                         selected_id_for_keys,
                         selection_touched_for_keys,
                     );
+                    providers_for_keys.borrow_mut().pending_publish = true;
                     request_scroll(scroll_request_for_keys);
                 }
                 return true;
@@ -595,6 +608,7 @@ pub(crate) fn register_key_handlers(
                                 selected_id_for_keys,
                                 selection_touched_for_keys,
                             );
+                            providers_for_keys.borrow_mut().pending_publish = true;
                             request_scroll(scroll_request_for_keys);
                         }
                         return true;
@@ -785,6 +799,7 @@ pub(crate) fn register_key_handlers(
                             selected_id_for_keys,
                             selection_touched_for_keys,
                         );
+                        providers_for_keys.borrow_mut().pending_publish = true;
                         request_scroll(scroll_request_for_keys);
                     }
                     return true;

@@ -603,13 +603,15 @@ pub(crate) fn commit_provider_results(
             &format!("query={query} rows={} owed=core", merged.len()),
         );
         return false;
-    } else if defer && pinned_row_missing && !providers.snapshot_is_complete() {
+    } else if pinned_row_missing && !providers.snapshot_is_complete() {
         // The user recalled a query with a pinned row, and a provider still
         // owes the row that pin belongs to (the indexer, typically). Even when
         // the core is ready through built-in rows, publishing this partial
         // snapshot would drop the pinned row from the list and overwrite the
         // remembered selection with the head - Enter would launch the wrong
-        // row. Wait for the complete snapshot instead.
+        // row. This holds for `Publish::Now` too: the key handler consumes the
+        // key when the settle does not publish, so nothing acts on a list that
+        // lacks the pin. The complete snapshot releases the hold.
         providers.pending_publish = true;
         super::paint_trace::note(
             "list-deferred",
@@ -1842,6 +1844,47 @@ mod tests {
             "a touched selection without an id is no pin and must not block the head"
         );
         assert_eq!(results.get()[0].id, "application:orca");
+    }
+
+    #[test]
+    fn acting_on_a_pinned_panel_waits_for_the_pinned_row() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use windui::signal::signal;
+        let pinned = file_row("everything:recalled-file");
+        let orca = application_row("application:orca", "Orca");
+        let mut providers = ProviderResults::default();
+        providers.reset(10, Vec::new(), true);
+        providers.applications = vec![orca];
+        providers.applications_ready = true;
+        // Ctrl+H cleared the published query; the user recalled the query with
+        // its remembered row pinned and pressed Enter before the indexer
+        // answered. `Publish::Now` must not swap the pin for the head row.
+        let providers = Rc::new(RefCell::new(providers));
+        let results = signal(vec![pinned]);
+        let version = results.version();
+        let selected_id = signal(String::from("everything:recalled-file"));
+        settle_results_for_query(
+            &providers,
+            signal(String::from("orca")),
+            signal(Vec::new()),
+            selected_id,
+            signal(0_usize),
+            signal(true),
+            results,
+            signal(false),
+        );
+        assert_eq!(
+            results.version(),
+            version,
+            "the partial snapshot must not replace the pinned list"
+        );
+        assert_eq!(
+            selected_id.get(),
+            "everything:recalled-file",
+            "the remembered selection must survive a settle that lacks its row"
+        );
+        assert!(providers.borrow().pending_publish);
     }
 
     #[test]
