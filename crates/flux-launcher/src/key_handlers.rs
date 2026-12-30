@@ -268,7 +268,14 @@ pub(crate) fn register_key_handlers(
         // path the field still holds the previous text, and publishing then is the
         // collapse-and-refill flash. History rows are excluded: there the list on
         // screen is the point of the keystroke.
+        // Alt+Up/Down cycles history and Right inside the text moves the caret:
+        // neither acts on the rows on screen, so neither settles the panel.
+        let history_cycle = alt_down && matches!(event.key, Key::Up | Key::Down);
+        let caret_right =
+            event.key == Key::Right && query_caret_position_for_keys.get() != query.chars().count();
         if !history_mode_for_keys.get()
+            && !history_cycle
+            && !caret_right
             && acts_on_the_selected_row(&event)
             && providers_for_keys.borrow().published_query != query
         {

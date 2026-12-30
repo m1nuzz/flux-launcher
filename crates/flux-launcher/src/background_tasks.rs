@@ -525,6 +525,7 @@ pub(crate) fn spawn_plugin_pipeline(
         // commit may repaint once more to add the plugin row that the settle
         // could not have shown - a single informative repaint, not a loop.
         providers.answer_plugins();
+        providers.slow_plugins_pending = false;
         *actions_for_plugins.borrow_mut() = response.actions;
         if response.available {
             providers.plugins = response.results;
@@ -599,6 +600,7 @@ pub(crate) fn spawn_native_pipeline(
             return;
         }
         let has_native_results = !response.results.is_empty();
+        providers.slow_native_plugins_pending = false;
         providers.native_plugins = response.results;
         if response.available {
             actions_for_native_plugins

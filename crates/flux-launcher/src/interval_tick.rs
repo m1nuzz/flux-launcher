@@ -24,8 +24,9 @@ use super::shell_icon_cache::{
 };
 use super::theme_text::normalize_everything_query;
 use super::ui_constants::{
-    EVERYTHING_MIN_QUERY_LEN, ICON_SETTLE_TICKS, PLUGIN_MIN_QUERY_LEN, SEARCH_INTERVAL,
-    SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH, SLOW_PROVIDER_DEBOUNCE_MS, TYPING_QUIET_MS,
+    EVERYTHING_MIN_QUERY_LEN, ICON_SETTLE_TICKS, PLUGIN_MIN_QUERY_LEN, PLUGIN_PUBLISH_GATE_MS,
+    SEARCH_INTERVAL, SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH, SLOW_PROVIDER_DEBOUNCE_MS,
+    TYPING_QUIET_MS,
 };
 use super::update_tasks::{request_update_check, update_check_due};
 use super::visual_preview;
@@ -1058,6 +1059,15 @@ pub(crate) fn register_interval(
             }
             let mut providers = providers_for_interval.borrow_mut();
             providers.typing_active = !query_is_quiet;
+            // A worker that never answers the debounced request must not hold
+            // a pinned recall forever: once the debounce plus the plugin
+            // budget have passed, the pinned-row hold stops waiting for it.
+            if now_ms.saturating_sub(last_query_change_ms)
+                >= SLOW_PROVIDER_DEBOUNCE_MS + PLUGIN_PUBLISH_GATE_MS
+            {
+                providers.slow_plugins_pending = false;
+                providers.slow_native_plugins_pending = false;
+            }
             // The budget decides how long the probe may hold the list, not how often
             // the list is published - that is decided inside `commit_provider_results`.
             // So opening the gate is not a licence to publish a half snapshot: the
@@ -1215,6 +1225,14 @@ pub(crate) fn register_interval(
             }
             let mut providers = providers_for_interval.borrow_mut();
             providers.reset(sequence, built_in_results.clone(), everything_expected);
+            if has_query && query_char_len >= PLUGIN_MIN_QUERY_LEN {
+                // The slow plugin workers are asked once this generation has
+                // been quiet for the debounce; the pinned-row hold waits for
+                // their answer so a pin that names a plugin row is not
+                // resolved before those rows can arrive.
+                providers.slow_plugins_pending = true;
+                providers.slow_native_plugins_pending = true;
+            }
             if plugins_due_now {
                 providers.expect_plugins(now_ms);
             }

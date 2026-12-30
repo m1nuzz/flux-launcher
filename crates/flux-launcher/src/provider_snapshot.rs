@@ -72,6 +72,13 @@ pub(crate) struct ProviderResults {
     /// calculator rows arrive in the same list publish instead of repainting
     /// the whole panel a moment later.
     pub(crate) plugins_pending: bool,
+    /// A debounced plugin request for this generation has not been answered
+    /// yet. Only the pinned-row hold consults it: an ordinary query must not
+    /// pay the slow-provider debounce, but a recalled pin that belongs to a
+    /// plugin row needs that answer before the pin can be resolved.
+    pub(crate) slow_plugins_pending: bool,
+    /// Same as `slow_plugins_pending` for the native plugin worker.
+    pub(crate) slow_native_plugins_pending: bool,
     /// Search-clock time after which a still-owed plugin answer stops holding the list.
     pub(crate) plugins_deadline_ms: u64,
     pub(crate) applications_ready: bool,
@@ -141,6 +148,8 @@ impl ProviderResults {
         self.path_probe_deadline_ms = 0;
         self.plugins_pending = false;
         self.plugins_deadline_ms = 0;
+        self.slow_plugins_pending = false;
+        self.slow_native_plugins_pending = false;
         self.applications_ready = false;
         self.everything_ready = !everything_expected;
         // A reset only happens on a keystroke, and any deferred snapshot belongs
@@ -603,19 +612,31 @@ pub(crate) fn commit_provider_results(
             &format!("query={query} rows={} owed=core", merged.len()),
         );
         return false;
-    } else if pinned_row_missing && !providers.snapshot_is_complete() {
-        // The user recalled a query with a pinned row, and a provider still
-        // owes the row that pin belongs to (the indexer, typically). Even when
-        // the core is ready through built-in rows, publishing this partial
-        // snapshot would drop the pinned row from the list and overwrite the
-        // remembered selection with the head - Enter would launch the wrong
-        // row. This holds for `Publish::Now` too: the key handler consumes the
-        // key when the settle does not publish, so nothing acts on a list that
-        // lacks the pin. The complete snapshot releases the hold.
+    } else if (pinned_row_missing
+        && (!providers.snapshot_is_complete()
+            || providers.slow_plugins_pending
+            || providers.slow_native_plugins_pending))
+        || (providers.path_probe_pending && !providers.snapshot_is_complete())
+    {
+        // Two snapshots must wait for the provider that still owes them even
+        // when the user acted on the panel (`Publish::Now`):
+        //
+        // - A recalled query with a pinned row: publishing a partial snapshot
+        //   would drop the pinned row and overwrite the remembered selection
+        //   with the head - Enter would launch the wrong row. The debounced
+        //   plugin answer is owed too, because the pin may be a plugin row.
+        // - A typed path whose probe is still pending: an application that
+        //   happens to share the text must not jump ahead of the exact place
+        //   the user named.
+        //
+        // The key handler consumes the acting key when the settle does not
+        // publish, so nothing acts on a list that lacks the owed row. The
+        // complete snapshot (or the provider's own budget) releases the hold.
+        let owed = if pinned_row_missing { "pinned" } else { "path" };
         providers.pending_publish = true;
         super::paint_trace::note(
             "list-deferred",
-            &format!("query={query} rows={} owed=pinned", merged.len()),
+            &format!("query={query} rows={} owed={owed}", merged.len()),
         );
         return false;
     } else if hold && providers.published_query == query && providers.published_providers {
@@ -1885,6 +1906,107 @@ mod tests {
             "the remembered selection must survive a settle that lacks its row"
         );
         assert!(providers.borrow().pending_publish);
+    }
+
+    #[test]
+    fn acting_on_a_path_query_waits_for_the_probe() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use windui::signal::signal;
+        let mut providers = ProviderResults::default();
+        providers.reset(11, Vec::new(), true);
+        providers.applications = vec![application_row("application:cmd", "Command Prompt")];
+        providers.applications_ready = true;
+        providers.expect_path_probe(1_000);
+        let providers = Rc::new(RefCell::new(providers));
+        let results = signal(vec![file_row("everything:old-place")]);
+        let version = results.version();
+        settle_results_for_query(
+            &providers,
+            signal(String::from(r"c:\tools\cmd")),
+            signal(Vec::new()),
+            signal(String::new()),
+            signal(0_usize),
+            signal(false),
+            results,
+            signal(false),
+        );
+        assert_eq!(
+            results.version(),
+            version,
+            "the exact place must land before any application that shares the text"
+        );
+        assert!(providers.borrow().published_query.is_empty());
+        assert!(providers.borrow().pending_publish);
+    }
+
+    #[test]
+    fn a_pinned_plugin_row_waits_for_the_slow_plugin_answer() {
+        use windui::signal::signal;
+        let plugin_row = SearchResult {
+            id: String::from("plugin:orca-note"),
+            title: String::from("Orca note"),
+            subtitle: String::from("Flow plugin"),
+            kind: ResultKind::Placeholder,
+            source: ResultSource::Plugin,
+            target: None,
+        };
+        let mut providers = ProviderResults::default();
+        providers.reset(12, Vec::new(), true);
+        providers.applications = vec![application_row("application:orca", "Orca")];
+        providers.applications_ready = true;
+        // The indexer and applications have answered, so the snapshot looks
+        // complete, but the debounced plugin request for this generation has
+        // not been answered yet and the pin names a plugin row.
+        providers.everything_ready = true;
+        providers.slow_plugins_pending = true;
+        providers.published_query = String::from("or");
+        providers.published_providers = true;
+        providers.typing_active = false;
+        let results = signal(vec![file_row("everything:old")]);
+        let selected_id = signal(String::from("plugin:orca-note"));
+        let published = commit_provider_results(
+            &mut providers,
+            "orca",
+            &[],
+            selected_id,
+            signal(0_usize),
+            signal(true),
+            results,
+            signal(false),
+            Publish::DeferWhileTyping,
+        );
+        assert!(
+            !published,
+            "the slow plugin answer is still owed for the pinned row"
+        );
+        assert_eq!(selected_id.get(), "plugin:orca-note");
+        assert!(providers.pending_publish);
+
+        providers.plugins = vec![plugin_row];
+        providers.slow_plugins_pending = false;
+        let published = commit_provider_results(
+            &mut providers,
+            "orca",
+            &[],
+            selected_id,
+            signal(0_usize),
+            signal(true),
+            results,
+            signal(false),
+            Publish::DeferWhileTyping,
+        );
+        assert!(published, "the plugin answer releases the pin");
+        assert!(
+            results.get().iter().any(|row| row.id == "plugin:orca-note"),
+            "the pinned plugin row is in the published list"
+        );
+        assert_eq!(
+            selected_id.get(),
+            "plugin:orca-note",
+            "the remembered selection stays on the plugin row"
+        );
+        assert!(!providers.pending_publish);
     }
 
     #[test]
