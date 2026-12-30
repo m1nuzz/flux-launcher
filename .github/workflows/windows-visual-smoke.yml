@@ -129,6 +129,12 @@ on:
         default: false
         type: boolean
 
+      packaged_app_matrix_smoke:
+        description: "安装并回归 RoundedTB、EarTrumpet、Files、Notepads 和 Calculator 的 AUMID 启动与裸 WindowsApps exe 去重"
+        required: false
+        default: false
+        type: boolean
+
       resource_profile_smoke:
         description: "执行有界重复查询资源测试并记录内存和 CPU 样本"
         required: false
@@ -157,7 +163,7 @@ concurrency:
 jobs:
   visual-smoke:
     runs-on: ${{ inputs.runner_label || 'windows-latest' }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.packaged_app_matrix_smoke && 90 || 45 }}
 
     steps:
       - name: 检出代码
@@ -373,6 +379,11 @@ jobs:
           $captureParams.FolderLaunchSmoke = $true
 
           & ./scripts/capture-mica.ps1 @captureParams
+
+      - name: 回归打包应用 AUMID 启动和裸路径去重
+        if: ${{ inputs.packaged_app_matrix_smoke == true }}
+        shell: pwsh
+        run: ./scripts/packaged-app-regression-smoke.ps1 -Executable ./target/x86_64-pc-windows-msvc/release/flux-launcher.exe -OutputDirectory ./artifacts/mica-smoke/packaged-app-matrix
 
       - name: 上传 Everything 验证产物
         if: ${{ always() && (inputs.everything_install_prompt_smoke == true || inputs.everything_plugins_settings_smoke == true) }}

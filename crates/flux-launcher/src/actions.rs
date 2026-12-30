@@ -192,8 +192,8 @@ pub(crate) fn copy_result_path(result: &SearchResult) -> bool {
 pub(crate) fn execute_result_action(result: &SearchResult, action: &ActionKind) -> bool {
     match action {
         ActionKind::Open => {
-            if let Some(target) = result.target.as_deref() {
-                crate::launch::open_path_async(target);
+            if result.target.is_some() {
+                crate::launch::open_result_async(result);
                 true
             } else {
                 false

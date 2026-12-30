@@ -412,6 +412,36 @@ fn application_duplicates_merge_by_canonical_target_and_prefer_start_menu() {
     assert!(merged[0].subtitle.contains("Start Menu"));
 }
 
+#[test]
+fn apps_folder_aumid_suppresses_same_package_windowsapps_executable() {
+    let aumid = SearchResult {
+        id: String::from("application:app-model-id:translucenttb"),
+        title: String::from("TranslucentTB"),
+        subtitle: String::from("Application • Start Menu"),
+        kind: ResultKind::Application,
+        source: ResultSource::ApplicationCatalog,
+        target: Some(String::from(
+            r"shell:AppsFolder\28017CharlesMilette.TranslucentTB_v826wp6bftszj!TranslucentTB",
+        )),
+    };
+    let executable = SearchResult::file(
+        String::from(
+            r"C:\Program Files\WindowsApps\28017CharlesMilette.TranslucentTB_2026.4.0.0_x64__v826wp6bftszj\TranslucentTB.exe",
+        ),
+        String::from("TranslucentTB.exe"),
+        String::from(r"C:\Program Files\WindowsApps"),
+    );
+
+    let merged = merge_application_duplicates(vec![executable, aumid]);
+
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].source, ResultSource::ApplicationCatalog);
+    assert!(merged[0]
+        .target
+        .as_deref()
+        .is_some_and(|target| target.starts_with("shell:AppsFolder\\")));
+}
+
 #[cfg(windows)]
 #[test]
 fn system_power_shell_merges_only_with_the_same_real_executable_path() {

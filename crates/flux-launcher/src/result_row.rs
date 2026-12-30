@@ -508,8 +508,8 @@ pub(crate) fn result_row(
                 ctx.hide_window();
                 return;
             }
-            if let Some(target) = target.as_deref() {
-                launch::open_path_async(target);
+            if target.is_some() {
+                launch::open_result_async(&result_for_actions);
                 ctx.hide_window();
                 return;
             }

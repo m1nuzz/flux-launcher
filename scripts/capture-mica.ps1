@@ -24,6 +24,7 @@
     [string]$PackagedAppQuery = "",
     [string]$PackagedAppUserModelId = "",
     [string]$PackagedAppProcessName = "",
+    [string]$PackagedAppBareExecutablePath = "",
     [switch]$ObsidianIconSmoke,
     [switch]$QueryClearOnReopenSmoke,
     [switch]$QueryResponsivenessSmoke,
@@ -134,6 +135,22 @@ public static class FluxWallpaper {
         char[] buffer = new char[256];
         int length = GetClassName(hwnd, buffer, buffer.Length);
         return length > 0 ? new string(buffer, 0, length) : "<unknown>";
+    }
+    public static IntPtr FindVisiblePopupMenuByProcessId(uint targetProcessId) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hWnd, lParam) => {
+            uint processId;
+            GetWindowThreadProcessId(hWnd, out processId);
+            if (processId != targetProcessId || !IsWindowVisible(hWnd)) return true;
+            char[] buffer = new char[256];
+            int length = GetClassName(hWnd, buffer, buffer.Length);
+            if (length > 0 && new string(buffer, 0, length) == "#32768") {
+                found = hWnd;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
     }
     public static uint WindowProcessIdAtPoint(int x, int y) {
         IntPtr hwnd = WindowFromPoint(new POINT { X = x, Y = y });
@@ -440,23 +457,21 @@ function Open-FluxTrayMenu {
     if (![FluxWallpaper]::PostMessage($LauncherHandle, $wmTrayIcon, [UIntPtr]::Zero, [IntPtr]$wmRButtonUp)) {
         throw "$Context could not post the real tray-menu callback."
     }
+    $launcherProcessId = [uint32]0
+    [FluxWallpaper]::GetWindowThreadProcessId($LauncherHandle, [ref]$launcherProcessId) | Out-Null
     $menuDeadline = (Get-Date).AddSeconds(2)
-    $menuReady = $false
+    $menuHandle = [IntPtr]::Zero
     while ((Get-Date) -lt $menuDeadline) {
-        if ([FluxWallpaper]::WindowClassAtPoint($MenuX, $MenuY) -eq "#32768") {
-            $menuReady = $true
+        $menuHandle = [FluxWallpaper]::FindVisiblePopupMenuByProcessId($launcherProcessId)
+        if ($menuHandle -ne [IntPtr]::Zero) {
             break
         }
         Start-Sleep -Milliseconds 50
     }
-    if (!$menuReady) {
-        throw "$Context could not observe the native popup menu."
-    }
-    # 用真实弹窗 HWND 与实测矩形定位，而不是假设键盘焦点一定落在菜单上。
-    $menuHandle = [FluxWallpaper]::WindowHandleAtPoint($MenuX, $MenuY)
     if ($menuHandle -eq [IntPtr]::Zero) {
-        throw "$Context could not resolve the popup menu HWND."
+        throw "$Context could not observe the native popup menu for process $launcherProcessId."
     }
+    # 从启动器进程枚举弹窗 HWND；菜单展开方向可能使光标锚点不在菜单矩形内。
     $menuRect = New-Object FluxWallpaper+RECT
     if (![FluxWallpaper]::GetWindowRect($menuHandle, [ref]$menuRect)) {
         throw "$Context could not read the popup menu rectangle."
@@ -483,7 +498,7 @@ function Invoke-FluxTrayMenuItemClick([int]$X, [int]$Y) {
 
 function Invoke-FluxTraySettingsClick {
     # 真实托盘菜单选择 Settings（菜单顺序：Show launcher / Settings / 分隔 /
-    # Game Mode / 分隔 / Exit，第二行即 Settings），随后测量设置面板几何。
+    # Refresh application catalog / 分隔 / Game Mode / 分隔 / Exit，第二行即 Settings），随后测量设置面板几何。
     # 返回对象同时给出「首个可见帧」与「最终帧」尺寸：首个可见帧用于断言面板
     # 不得先以紧凑搜索条闪现，最终帧用于既有的「打开后达到完整尺寸」断言。
     param(
@@ -496,7 +511,7 @@ function Invoke-FluxTraySettingsClick {
     )
     $menu = Open-FluxTrayMenu -LauncherHandle $LauncherHandle -MenuX $MenuX -MenuY $MenuY -Context $Context
     $settingsX = $menu.Left + [int]($menu.Width / 2)
-    $settingsY = $menu.Top + [int]($menu.Height * 0.38)
+    $settingsY = $menu.Top + [int]($menu.Height * 0.30)
     Write-Host "$Context Settings click=($settingsX,$settingsY)"
     Invoke-FluxTrayMenuItemClick -X $settingsX -Y $settingsY
     $geometryDeadline = (Get-Date).AddSeconds(3)
@@ -686,6 +701,17 @@ foreach ($fixtureName in $wabFixtureNames) {
         "Flux WAB smoke application fixture"
     }
     $shortcut.Save()
+}
+if ($PackagedAppLaunchSmoke -and ![string]::IsNullOrWhiteSpace($PackagedAppBareExecutablePath)) {
+    $packagedAppShortcutName = $PackagedAppQuery.Replace("\", "_").Replace("/", "_")
+    $packagedAppBareShortcutPath = Join-Path $wabFixtureRoot "$packagedAppShortcutName.lnk"
+    $packagedAppBareShortcut = $shortcutShell.CreateShortcut(
+        $packagedAppBareShortcutPath
+    )
+    $packagedAppBareShortcut.TargetPath = $PackagedAppBareExecutablePath
+    $packagedAppBareShortcut.WorkingDirectory = Split-Path -Parent $PackagedAppBareExecutablePath
+    $packagedAppBareShortcut.Description = "Packaged app raw WindowsApps executable dedupe smoke fixture"
+    $packagedAppBareShortcut.Save()
 }
 $launchProbeShortcut = $shortcutShell.CreateShortcut((Join-Path $wabFixtureRoot "Zq7LaunchProbe.lnk"))
 $launchProbeShortcut.TargetPath = Join-Path $env:WINDIR "System32\cmd.exe"
@@ -1232,19 +1258,20 @@ try {
             if (![FluxWallpaper]::PostMessage($launcherHandle, $wmTrayIcon, [UIntPtr]::Zero, [IntPtr]$wmRButtonUp)) {
                 throw "Tray Settings deactivation smoke could not reopen the tray menu for cleanup."
             }
+            $launcherProcessId = [uint32]0
+            [FluxWallpaper]::GetWindowThreadProcessId($launcherHandle, [ref]$launcherProcessId) | Out-Null
             $cleanupMenuDeadline = (Get-Date).AddSeconds(2)
-            $cleanupMenuReady = $false
+            $cleanupMenuHandle = [IntPtr]::Zero
             while ((Get-Date) -lt $cleanupMenuDeadline) {
-                if ([FluxWallpaper]::WindowClassAtPoint($trayMenuX, $trayMenuY) -eq "#32768") {
-                    $cleanupMenuReady = $true
+                $cleanupMenuHandle = [FluxWallpaper]::FindVisiblePopupMenuByProcessId($launcherProcessId)
+                if ($cleanupMenuHandle -ne [IntPtr]::Zero) {
                     break
                 }
                 Start-Sleep -Milliseconds 50
             }
-            if (!$cleanupMenuReady) {
-                throw "Tray Settings deactivation smoke could not observe the cleanup popup menu."
+            if ($cleanupMenuHandle -eq [IntPtr]::Zero) {
+                throw "Tray Settings deactivation smoke could not observe the cleanup popup menu for process $launcherProcessId."
             }
-            $cleanupMenuHandle = [FluxWallpaper]::WindowHandleAtPoint($trayMenuX, $trayMenuY)
             $cleanupMenuRect = New-Object FluxWallpaper+RECT
             if ($cleanupMenuHandle -eq [IntPtr]::Zero -or
                 ![FluxWallpaper]::GetWindowRect($cleanupMenuHandle, [ref]$cleanupMenuRect)) {
@@ -1570,15 +1597,21 @@ try {
         } | ForEach-Object {
             if ($_ -match "`ticon_target=([^`t]*)") { $Matches[1] }
         } | Where-Object { $_ -and $_.Length -gt 0 } | Sort-Object -Unique)
-        $loadedPowerShellTargets = @(Get-Content $iconProbePath -ErrorAction SilentlyContinue | ForEach-Object {
-            if ($_ -match "(?i)^target=(.*)`tloaded=True$") { $Matches[1] }
-        } | Where-Object { $_ -and $_.Length -gt 0 } | Sort-Object -Unique)
-        $loadedEagerPowerShellIconTargets = @($eagerPowerShellIconTargets | Where-Object {
-            $loadedPowerShellTargets -contains $_
-        })
-        $unloadedEagerPowerShellIconTargets = @($eagerPowerShellIconTargets | Where-Object {
-            $loadedPowerShellTargets -notcontains $_
-        })
+        $iconLoadDeadline = (Get-Date).AddSeconds(5)
+        do {
+            $loadedPowerShellTargets = @(Get-Content $iconProbePath -ErrorAction SilentlyContinue | ForEach-Object {
+                if ($_ -match "(?i)^target=(.*)`tloaded=True$") { $Matches[1] }
+            } | Where-Object { $_ -and $_.Length -gt 0 } | Sort-Object -Unique)
+            $loadedEagerPowerShellIconTargets = @($eagerPowerShellIconTargets | Where-Object {
+                $loadedPowerShellTargets -contains $_
+            })
+            $unloadedEagerPowerShellIconTargets = @($eagerPowerShellIconTargets | Where-Object {
+                $loadedPowerShellTargets -notcontains $_
+            })
+            if ($unloadedEagerPowerShellIconTargets.Count -gt 0) {
+                Start-Sleep -Milliseconds 100
+            }
+        } while ($unloadedEagerPowerShellIconTargets.Count -gt 0 -and (Get-Date) -lt $iconLoadDeadline)
         $powerShellIconProbe =
             $eagerPowerShellIconTargets.Count -gt 0 -and
             $unloadedEagerPowerShellIconTargets.Count -eq 0 -and
@@ -1592,8 +1625,19 @@ try {
         }
     }
     if ($CalculatorSmoke) {
+        # Earlier probes may have left the launcher focused on a result or another
+        # control. Explicitly focus the search box before replacing its contents;
+        # otherwise WScript.SendKeys can append to the previous query on hosted CI.
+        [FluxWallpaper]::SetForegroundWindow($launcherHandle) | Out-Null
+        $shell.AppActivate($process.Id) | Out-Null
+        [FluxWallpaper]::SetCursorPos($searchX, $searchY) | Out-Null
+        [FluxWallpaper]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        [FluxWallpaper]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 150
         $shell.SendKeys("^a")
+        Start-Sleep -Milliseconds 100
         $shell.SendKeys("{BACKSPACE}")
+        Start-Sleep -Milliseconds 100
         # WScript.Shell.SendKeys treats plus as a Shift modifier; escape it
         # so the application receives the literal expression `1+1`.
         $shell.SendKeys("1{+}1")
@@ -1637,8 +1681,16 @@ try {
         if (Test-Path $queryProbePath) {
             Clear-Content -Path $queryProbePath -ErrorAction SilentlyContinue
         }
+        [FluxWallpaper]::SetForegroundWindow($launcherHandle) | Out-Null
+        $shell.AppActivate($process.Id) | Out-Null
+        [FluxWallpaper]::SetCursorPos($searchX, $searchY) | Out-Null
+        [FluxWallpaper]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        [FluxWallpaper]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 150
         $shell.SendKeys("^a")
+        Start-Sleep -Milliseconds 100
         $shell.SendKeys("{BACKSPACE}")
+        Start-Sleep -Milliseconds 100
         $shell.SendKeys("2026-08")
         Start-Sleep -Milliseconds 700
         Save-Screenshot "calculator-date-like.png"
@@ -2265,6 +2317,8 @@ try {
     $packagedAppTarget = ""
     $packagedAppProcessIdsBefore = @()
     $packagedAppProcessIdsAfter = @()
+    $packagedAppAumidBranchProbe = !$PackagedAppLaunchSmoke
+    $packagedAppBareShortcutResultCount = 0
     $packagedAppLaunchProbe = !$PackagedAppLaunchSmoke
     if ($PackagedAppLaunchSmoke) {
         $installedStartApp = @(
@@ -2292,6 +2346,65 @@ try {
         $expectedPackagedAppTarget = "shell:AppsFolder\$PackagedAppUserModelId"
         if (!$packagedAppTarget -or $packagedAppTarget -ine $expectedPackagedAppTarget) {
             throw "Packaged app was not returned by Flux's AppsFolder catalog with an AUMID launch target. query=$PackagedAppQuery, aumid=$PackagedAppUserModelId, target=$packagedAppTarget, expected=$expectedPackagedAppTarget, probe=$compactAppProbePath"
+        }
+        if (![string]::IsNullOrWhiteSpace($PackagedAppBareExecutablePath)) {
+            $exactTitlePattern = "`ttitle=$([regex]::Escape($installedStartApp.Name))`t"
+            $snapshotPattern = "^snapshot`tquery=$escapedQuery`tcount=(?<count>\d+)$"
+            $matchingAppRows = @()
+            $completeQuerySnapshot = $false
+            $probeSnapshotDeadline = (Get-Date).AddSeconds(10)
+            do {
+                $probeLines = @(Get-Content $compactAppProbePath)
+                $latestQuerySnapshot = -1
+                for ($lineIndex = 0; $lineIndex -lt $probeLines.Count; $lineIndex++) {
+                    if ($probeLines[$lineIndex] -match $snapshotPattern) {
+                        $latestQuerySnapshot = $lineIndex
+                    }
+                }
+
+                if ($latestQuerySnapshot -ge 0) {
+                    $snapshotMatch = [regex]::Match($probeLines[$latestQuerySnapshot], $snapshotPattern)
+                    $expectedSnapshotRowCount = [int]$snapshotMatch.Groups["count"].Value
+                    $snapshotRows = [System.Collections.Generic.List[string]]::new()
+                    for ($lineIndex = $latestQuerySnapshot + 1; $lineIndex -lt $probeLines.Count; $lineIndex++) {
+                        if ($probeLines[$lineIndex] -match "^snapshot`t") {
+                            break
+                        }
+                        if ($probeLines[$lineIndex] -match "^query=") {
+                            $snapshotRows.Add($probeLines[$lineIndex])
+                        }
+                    }
+
+                    if ($snapshotRows.Count -ge $expectedSnapshotRowCount) {
+                        $matchingAppRows = @($snapshotRows | Where-Object {
+                            $_ -match $packagedAppProbePattern -and $_ -match $exactTitlePattern
+                        })
+                        $completeQuerySnapshot = $true
+                    }
+                }
+
+                if (!$completeQuerySnapshot) {
+                    Start-Sleep -Milliseconds 100
+                }
+            } while (!$completeQuerySnapshot -and (Get-Date) -lt $probeSnapshotDeadline)
+
+            if (!$completeQuerySnapshot) {
+                throw "Packaged app probe did not record a result snapshot for query=$PackagedAppQuery. probe=$compactAppProbePath"
+            }
+            $packagedAppBareShortcutResultCount = $matchingAppRows.Count
+            $matchingTargets = @($matchingAppRows | ForEach-Object {
+                if ($_ -match "`ttarget=(?<target>.+)$") { $Matches["target"] }
+            })
+            $matchingAumidTargets = @($matchingTargets | Where-Object { $_ -ieq $expectedPackagedAppTarget })
+            $bareShortcutStillVisible = @($matchingTargets | Where-Object {
+                $_ -ieq $packagedAppBareShortcutPath
+            }).Count -gt 0
+            if ($matchingAppRows.Count -eq 0 -or
+                $matchingTargets[0] -ine $expectedPackagedAppTarget -or
+                $matchingAumidTargets.Count -ne 1 -or
+                $bareShortcutStillVisible) {
+                throw "Packaged app catalog did not prioritize its AUMID and suppress the injected raw WindowsApps shortcut. query=$PackagedAppQuery, matching_titles=$($matchingAppRows.Count), targets=$($matchingTargets -join ', '), expected_first=$expectedPackagedAppTarget, bare_shortcut=$packagedAppBareShortcutPath, bare_exe=$PackagedAppBareExecutablePath"
+            }
         }
         $packagedAppProcessIdsBefore = @(
             Get-Process -Name $PackagedAppProcessName -ErrorAction SilentlyContinue |
@@ -2333,9 +2446,16 @@ try {
                 $packagedAppLaunchProbe = $true
             }
         }
-        if ($packagedAppLaunchProbe -or
-            (!$PackagedAppLaunchSmoke -and
-                ($enterTraceLines | Where-Object { $_ -match "`tprocess-created$" }))) {
+        if ($PackagedAppLaunchSmoke) {
+            $sawCompletedAumidActivation =
+                @($enterTraceLines | Where-Object {
+                    $_ -match "`tlaunch-final-branch:application-activation-manager$"
+                }).Count -gt 0 -and
+                @($enterTraceLines | Where-Object { $_ -match "`tpackaged-app-activated:\d+$" }).Count -gt 0
+            if ($packagedAppLaunchProbe -and $sawCompletedAumidActivation) {
+                break
+            }
+        } elseif ($enterTraceLines | Where-Object { $_ -match "`tprocess-created$" }) {
             break
         }
         Start-Sleep -Milliseconds 100
@@ -2351,6 +2471,17 @@ try {
         if (!$packagedAppLaunchProbe) {
             $tracePreview = ($enterTraceLines -join ' | ')
             throw "Packaged app did not start after Flux Enter. aumid=$PackagedAppUserModelId, process_name=$PackagedAppProcessName, trace=$tracePreview"
+        }
+        $sawAppsFolderSource = @($enterTraceLines | Where-Object { $_ -match "`tlaunch-target-source:apps-folder-aumid$" }).Count -gt 0
+        $sawAumidActivationAttempt = @($enterTraceLines | Where-Object { $_ -match "`tlaunch-attempt-branch:application-activation-manager$" }).Count -gt 0
+        $sawAumidActivationSuccess = @($enterTraceLines | Where-Object { $_ -match "`tlaunch-final-branch:application-activation-manager$" }).Count -gt 0
+        $sawAumidProcessId = @($enterTraceLines | Where-Object { $_ -match "`tpackaged-app-activated:\d+$" }).Count -gt 0
+        $packagedAppAumidBranchProbe =
+            $sawAppsFolderSource -and $sawAumidActivationAttempt -and
+            $sawAumidActivationSuccess -and $sawAumidProcessId
+        if (!$packagedAppAumidBranchProbe) {
+            $tracePreview = ($enterTraceLines -join ' | ')
+            throw "Packaged app launch did not complete the AUMID activation branch. aumid=$PackagedAppUserModelId source=$sawAppsFolderSource attempted=$sawAumidActivationAttempt activated=$sawAumidActivationSuccess pid=$sawAumidProcessId trace=$tracePreview"
         }
     }
     $launchDispatchLine = $enterTraceLines | Where-Object { $_ -match "`tlaunch-dispatch$" } | Select-Object -First 1
@@ -3397,9 +3528,12 @@ try {
         EnterProcessCreatedTimestamp = $processCreatedTimestamp
         EnterHideQuery = $enterHideQuery
         PackagedAppLaunchProbe = $packagedAppLaunchProbe
+        PackagedAppAumidBranchProbe = $packagedAppAumidBranchProbe
         PackagedAppUserModelId = $PackagedAppUserModelId
         PackagedAppTarget = $packagedAppTarget
         PackagedAppProcessIdsAfter = @($packagedAppProcessIdsAfter)
+        PackagedAppBareExecutablePath = $PackagedAppBareExecutablePath
+        PackagedAppBareShortcutResultCount = $packagedAppBareShortcutResultCount
         LaunchProcessCreationProbe = $SkipLaunchProcessSmoke -or $launchProcessCreationProbe
         LaunchProbeQuery = $launchProbeQuery
         LaunchProbeDispatchObserved = $launchProbeDispatchObserved
