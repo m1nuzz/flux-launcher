@@ -192,9 +192,12 @@ builtin:
     confirm_shutdown_timeout: "Flux will shut down Windows in %{seconds}s. Continue?"
     confirm_restart_now: "Flux will restart Windows now. Continue?"
     confirm_restart_timeout: "Flux will restart Windows in %{seconds}s. Continue?"
+    confirm_sign_out: "Flux will sign out the current Windows user. Unsaved work may be lost. Continue?"
+    confirm_lock: "Flux will lock Windows now. Your apps will stay open. Continue?"
+    confirm_sleep: "Flux will put Windows to sleep now. Your apps will stay open. Continue?"
+    confirm_hibernate: "Flux will hibernate Windows now. Your apps will stay open. Continue?"
     confirm_no: "No"
     confirm_yes: "Yes"
-    confirm_hint: "No is selected by default. Use Tab or ← / → to switch, then press Enter."
 action:
   open: Open
   copy_name: Copy name

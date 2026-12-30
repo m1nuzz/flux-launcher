@@ -169,6 +169,16 @@ pub(crate) struct SystemCommandConfirmationState {
     pending_action: Rc<RefCell<Option<PluginAction>>>,
 }
 
+#[derive(Clone, Copy)]
+enum ConfirmedSystemCommand {
+    Shutdown,
+    Restart,
+    SignOut,
+    Lock,
+    Sleep,
+    Hibernate,
+}
+
 impl SystemCommandConfirmationState {
     pub(crate) fn new() -> Self {
         Self {
@@ -216,11 +226,15 @@ impl SystemCommandConfirmationState {
             .set(if yes_selected { "●" } else { "○" }.into());
     }
 
-    /// 仅拦截关机和重启；确认前不启动系统命令。
+    /// 拦截所有会改变 Windows 会话或电源状态的内置系统命令。
     pub(crate) fn request_if_needed(&self, result: &SearchResult, action: &PluginAction) -> bool {
-        let is_restart = match result.id.as_str() {
-            "system-command:shutdown" => false,
-            "system-command:restart" => true,
+        let command = match result.id.as_str() {
+            "system-command:shutdown" => ConfirmedSystemCommand::Shutdown,
+            "system-command:restart" => ConfirmedSystemCommand::Restart,
+            "system-command:sign-out" => ConfirmedSystemCommand::SignOut,
+            "system-command:lock" => ConfirmedSystemCommand::Lock,
+            "system-command:sleep" => ConfirmedSystemCommand::Sleep,
+            "system-command:hibernate" => ConfirmedSystemCommand::Hibernate,
             _ => return false,
         };
         let PluginAction::RunCommand { .. } = action else {
@@ -230,19 +244,34 @@ impl SystemCommandConfirmationState {
         let PluginAction::RunCommand { arguments, .. } = &mut pending_action else {
             return false;
         };
-        if command_timeout(arguments).is_none() {
+        if matches!(
+            command,
+            ConfirmedSystemCommand::Shutdown | ConfirmedSystemCommand::Restart
+        ) && command_timeout(arguments).is_none()
+        {
             arguments.push_str(" /t 0");
         }
         self.set_yes_selected(false);
-        let seconds = command_timeout(arguments).unwrap_or_default();
-        let message = match (is_restart, seconds) {
-            (false, 0) => t!("builtin.system.confirm_shutdown_now").into_owned(),
-            (false, seconds) => {
-                t!("builtin.system.confirm_shutdown_timeout", seconds = seconds).into_owned()
+        let message = match command {
+            ConfirmedSystemCommand::Shutdown => {
+                match command_timeout(arguments).unwrap_or_default() {
+                    0 => t!("builtin.system.confirm_shutdown_now").into_owned(),
+                    seconds => t!("builtin.system.confirm_shutdown_timeout", seconds = seconds)
+                        .into_owned(),
+                }
             }
-            (true, 0) => t!("builtin.system.confirm_restart_now").into_owned(),
-            (true, seconds) => {
-                t!("builtin.system.confirm_restart_timeout", seconds = seconds).into_owned()
+            ConfirmedSystemCommand::Restart => match command_timeout(arguments).unwrap_or_default()
+            {
+                0 => t!("builtin.system.confirm_restart_now").into_owned(),
+                seconds => {
+                    t!("builtin.system.confirm_restart_timeout", seconds = seconds).into_owned()
+                }
+            },
+            ConfirmedSystemCommand::SignOut => t!("builtin.system.confirm_sign_out").into_owned(),
+            ConfirmedSystemCommand::Lock => t!("builtin.system.confirm_lock").into_owned(),
+            ConfirmedSystemCommand::Sleep => t!("builtin.system.confirm_sleep").into_owned(),
+            ConfirmedSystemCommand::Hibernate => {
+                t!("builtin.system.confirm_hibernate").into_owned()
             }
         };
         self.message.set(message);
@@ -273,7 +302,6 @@ pub(crate) fn system_command_confirmation_dialog(
     let no_label = i18n_hub.tr(|| t!("builtin.system.confirm_no").into_owned());
     let yes_label = i18n_hub.tr(|| t!("builtin.system.confirm_yes").into_owned());
     let title = i18n_hub.tr(|| t!("builtin.system.confirm_title").into_owned());
-    let hint = i18n_hub.tr(|| t!("builtin.system.confirm_hint").into_owned());
 
     let no_choice = confirmation_choice(no_label, state.no_marker, move |_| cancel_state.dismiss());
     let yes_choice = confirmation_choice(yes_label, state.yes_marker, move |ctx| {
@@ -301,13 +329,6 @@ pub(crate) fn system_command_confirmation_dialog(
                 .font_size(14.0)
                 .fg(Color::rgba(239, 242, 248, 255))
                 .max_lines(3)
-                .truncate(Truncate::End),
-        )
-        .child(
-            Element::label(hint)
-                .font_size(11.0)
-                .fg(Color::rgba(185, 192, 205, 255))
-                .max_lines(2)
                 .truncate(Truncate::End),
         )
         .child(
@@ -357,11 +378,23 @@ fn confirmation_choice(
 mod system_command_confirmation_tests {
     use super::SystemCommandConfirmationState;
     use crate::plugins::PluginAction;
+    use flux_core::{ResultKind, ResultSource, SearchResult};
 
     fn pending_shutdown() -> PluginAction {
         PluginAction::RunCommand {
             program: String::from("shutdown.exe"),
             arguments: String::from("/s /t 0"),
+        }
+    }
+
+    fn command_result(id: &str) -> SearchResult {
+        SearchResult {
+            id: id.to_owned(),
+            title: String::new(),
+            subtitle: String::new(),
+            kind: ResultKind::Command,
+            source: ResultSource::BuiltIn,
+            target: None,
         }
     }
 
@@ -407,5 +440,63 @@ mod system_command_confirmation_tests {
         assert!(!state.visible.get());
         assert!(state.pending_action.borrow().is_none());
         assert!(!state.yes_selected.get());
+    }
+
+    #[test]
+    fn all_six_system_commands_require_confirmation() {
+        let cases = [
+            ("system-command:shutdown", "shutdown.exe", "/s", "/s /t 0"),
+            ("system-command:restart", "shutdown.exe", "/r", "/r /t 0"),
+            ("system-command:sign-out", "shutdown.exe", "/l", "/l"),
+            (
+                "system-command:lock",
+                "rundll32.exe",
+                "user32.dll,LockWorkStation",
+                "user32.dll,LockWorkStation",
+            ),
+            (
+                "system-command:sleep",
+                "rundll32.exe",
+                "powrprof.dll,SetSuspendState 0,1,0",
+                "powrprof.dll,SetSuspendState 0,1,0",
+            ),
+            ("system-command:hibernate", "shutdown.exe", "/h", "/h"),
+        ];
+
+        for (id, program, arguments, confirmed_arguments) in cases {
+            let state = SystemCommandConfirmationState::new();
+            let action = PluginAction::RunCommand {
+                program: program.to_owned(),
+                arguments: arguments.to_owned(),
+            };
+
+            assert!(
+                state.request_if_needed(&command_result(id), &action),
+                "{id}"
+            );
+            assert!(state.visible.get(), "{id} should show confirmation");
+            assert!(!state.yes_selected.get(), "{id} should default to No");
+            assert!(matches!(
+                state.pending_action.borrow().as_ref(),
+                Some(PluginAction::RunCommand { program: pending_program, arguments: pending_arguments })
+                    if pending_program == program && pending_arguments == confirmed_arguments
+            ));
+        }
+    }
+
+    #[test]
+    fn delayed_power_command_confirmation_preserves_the_requested_timeout() {
+        let state = SystemCommandConfirmationState::new();
+        let action = PluginAction::RunCommand {
+            program: String::from("shutdown.exe"),
+            arguments: String::from("/s /t 45"),
+        };
+
+        assert!(state.request_if_needed(&command_result("system-command:shutdown"), &action));
+        assert!(state.message.get().contains("45"));
+        assert!(matches!(
+            state.pending_action.borrow().as_ref(),
+            Some(PluginAction::RunCommand { arguments, .. }) if arguments == "/s /t 45"
+        ));
     }
 }

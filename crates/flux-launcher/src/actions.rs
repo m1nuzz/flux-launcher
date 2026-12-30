@@ -101,10 +101,7 @@ pub(crate) fn actions_for_result(
             kind: ActionKind::CopyFolderPath,
         });
     }
-    if !matches!(
-        result.id.as_str(),
-        "system-command:shutdown" | "system-command:restart"
-    ) {
+    if !result.id.starts_with("system-command:") {
         if let Some(invocation) = plugin_actions.get(&result.id).cloned() {
             actions.push(ActionItem {
                 id: format!("{}:plugin", result.id),
