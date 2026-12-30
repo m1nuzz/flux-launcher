@@ -192,7 +192,9 @@ builtin:
     confirm_shutdown_timeout: "Flux will shut down Windows in %{seconds}s. Continue?"
     confirm_restart_now: "Flux will restart Windows now. Continue?"
     confirm_restart_timeout: "Flux will restart Windows in %{seconds}s. Continue?"
-    confirm_button: "Proceed"
+    confirm_no: "No"
+    confirm_yes: "Yes"
+    confirm_hint: "No is selected by default. Use Tab or ← / → to switch, then press Enter."
 action:
   open: Open
   copy_name: Copy name

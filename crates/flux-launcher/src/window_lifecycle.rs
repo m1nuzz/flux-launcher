@@ -7,6 +7,7 @@ use windui::prelude::{Color, Signal};
 use crate::accent::selection_color_for_settings;
 use crate::actions::ActionItem;
 use crate::keyboard_layout;
+use crate::launcher_dialogs::SystemCommandConfirmationState;
 use crate::window_state::launcher_window_geometry_with_sizes;
 
 pub(crate) fn on_window_show(
@@ -71,8 +72,10 @@ pub(crate) fn on_window_hide(
     launcher_width: Signal<u16>,
     launcher_height: Signal<u16>,
     window_size: WindowSizeHandle,
+    system_command_confirmation: SystemCommandConfirmationState,
 ) -> impl FnMut() + 'static {
     move || {
+        system_command_confirmation.dismiss();
         let (enabled, clear_query) = settings
             .read()
             .map(|settings| {

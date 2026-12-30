@@ -523,6 +523,7 @@ pub(crate) fn run_launcher(setup: LauncherSetup, single_instance_disabled: bool)
         launcher_width,
         launcher_height,
         size_for_visibility: window_size.clone(),
+        system_command_confirmation,
         content,
     });
 }
@@ -560,6 +561,7 @@ struct LauncherRuntimeInputs {
     launcher_width: Signal<u16>,
     launcher_height: Signal<u16>,
     size_for_visibility: WindowSizeHandle,
+    system_command_confirmation: SystemCommandConfirmationState,
     content: Element,
 }
 
@@ -597,6 +599,7 @@ fn register_launcher_runtime(inputs: LauncherRuntimeInputs) {
         launcher_width,
         launcher_height,
         size_for_visibility,
+        system_command_confirmation,
         content,
     } = inputs;
     let app = app
@@ -663,6 +666,7 @@ fn register_launcher_runtime(inputs: LauncherRuntimeInputs) {
         launcher_width,
         launcher_height,
         window_size: size_for_visibility,
+        system_command_confirmation,
     })
     .run();
 }
@@ -794,6 +798,7 @@ struct WindowHideInputs {
     launcher_width: Signal<u16>,
     launcher_height: Signal<u16>,
     window_size: WindowSizeHandle,
+    system_command_confirmation: SystemCommandConfirmationState,
 }
 
 fn register_window_hide(inputs: WindowHideInputs) -> App {
@@ -818,6 +823,7 @@ fn register_window_hide(inputs: WindowHideInputs) -> App {
         launcher_width,
         launcher_height,
         window_size,
+        system_command_confirmation,
     } = inputs;
     app.on_window_hide(window_lifecycle::on_window_hide(
         shared_settings,
@@ -839,6 +845,7 @@ fn register_window_hide(inputs: WindowHideInputs) -> App {
         launcher_width,
         launcher_height,
         window_size,
+        system_command_confirmation,
     ))
 }
 

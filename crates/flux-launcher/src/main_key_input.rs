@@ -24,6 +24,7 @@ use crate::keyboard::{
     handle_result_navigation, handle_run_as_admin_shortcut, is_run_as_admin_key, open_history_mode,
     select_history_result, shift_key_is_down, ActionKeyContext, EnterKeyContext,
 };
+use crate::plugins;
 use crate::query::ProviderResults;
 use crate::window_state::request_scroll;
 
@@ -64,7 +65,7 @@ pub(crate) struct KeyInputContext {
     pub(crate) query_for_priority: Signal<String>,
     pub(crate) launcher_width: Signal<u16>,
     pub(crate) launcher_height: Signal<u16>,
-    pub(crate) plugin_actions: Rc<RefCell<HashMap<String, crate::plugins::PluginAction>>>,
+    pub(crate) plugin_actions: Rc<RefCell<HashMap<String, plugins::PluginAction>>>,
     pub(crate) query_history: Rc<RefCell<Vec<String>>>,
     pub(crate) settings: Arc<RwLock<Settings>>,
     pub(crate) providers: Rc<RefCell<ProviderResults>>,
@@ -78,6 +79,23 @@ pub(crate) struct KeyInputContext {
 /// 与 `main.rs` 原 `on_key` 闭包逐行等价：录制激活键、复制快捷键、历史模式、
 /// 内联补全、Tab 选择、动作模式、以管理员运行、以及上/下/右/回车导航。
 pub(crate) fn handle_key_input(event: KeyEvent, keys: &KeyInputContext) -> bool {
+    if keys.system_command_confirmation.visible.get() {
+        if !event.pressed {
+            return true;
+        }
+        match event.key {
+            Key::Escape => keys.system_command_confirmation.dismiss(),
+            Key::Left | Key::Right | Key::Tab => keys.system_command_confirmation.toggle_choice(),
+            Key::Enter => {
+                if let Some(action) = keys.system_command_confirmation.resolve_choice() {
+                    plugins::execute_async(action);
+                    keys.window_op.hide_window();
+                }
+            }
+            _ => {}
+        }
+        return true;
+    }
     let system_command_confirmation = keys.system_command_confirmation.clone();
     let KeyInputContext {
         activation:
