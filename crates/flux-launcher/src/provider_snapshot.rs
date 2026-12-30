@@ -510,16 +510,19 @@ pub(crate) fn commit_provider_results(
     results: Signal<Vec<SearchResult>>,
     history_mode: Signal<bool>,
     publish: Publish,
-) {
+) -> bool {
     if history_mode.get() {
         // The Ctrl+H list owns the visible rows. Publishing here would swap the
         // history rows out from under the arrow keys while the user is still
         // navigating them, so only record that the screen no longer matches this
         // query: the providers keep their data and the next key handler
-        // republishes it once history mode ends.
+        // republishes it once history mode ends. A publish is owed when that
+        // happens even if the query text is recalled unchanged, so the tick
+        // still has a reason to republish.
+        providers.pending_publish = true;
         providers.published_query.clear();
         providers.published_file_baseline = None;
-        return;
+        return false;
     }
     if publish == Publish::DeferWhileTyping && providers.plugins_pending {
         // A keyword query is owed its built-in plugin rows; queue this snapshot
@@ -532,7 +535,7 @@ pub(crate) fn commit_provider_results(
         // on the panel and needs the typed query's rows at once.
         providers.pending_publish = true;
         super::paint_trace::note("list-owed-plugins", &format!("query={query}"));
-        return;
+        return false;
     }
     let merged = providers.merged(query, priorities);
     let shown = results.get();
@@ -548,7 +551,15 @@ pub(crate) fn commit_provider_results(
     // names has not landed yet: an application that happens to share the text
     // must not jump ahead of it. The escape below only exists for providers
     // that already answered, so the owed probe closes it.
-    let new_head = if providers.path_probe_pending {
+    //
+    // A pinned row the user recalled has to survive the escape as well. A
+    // snapshot built while the indexer is still owed may not contain that row
+    // at all, and publishing it would make the reconciliation below replace
+    // the pinned id with the head row - Enter would then launch the application
+    // instead of the row the user chose. Wait for the complete snapshot instead.
+    let pinned_row_missing =
+        selection_touched.get() && !merged.iter().any(|row| row.id == selected_id.get());
+    let new_head = if providers.path_probe_pending || pinned_row_missing {
         None
     } else {
         unseen_head(&merged, &shown, query)
@@ -578,7 +589,7 @@ pub(crate) fn commit_provider_results(
             "list-owed-calculator",
             &format!("query={query} rows={} shown={}", merged.len(), shown.len()),
         );
-        return;
+        return false;
     } else if defer && !providers.core_ready() {
         // The applications half answered, but a provider this query still owes
         // (the indexer, or a path probe) has not: the snapshot has nothing new
@@ -590,7 +601,7 @@ pub(crate) fn commit_provider_results(
             "list-deferred",
             &format!("query={query} rows={} owed=core", merged.len()),
         );
-        return;
+        return false;
     } else if hold && providers.published_query == query && providers.published_providers {
         // This keystroke is already on screen and the user is still typing. A
         // second publish for the same query would rebuild every row again - the
@@ -601,7 +612,7 @@ pub(crate) fn commit_provider_results(
             "list-deferred",
             &format!("query={query} rows={}", merged.len()),
         );
-        return;
+        return false;
     } else if defer && merged.len() < shown.len() && !providers.snapshot_is_complete() {
         // A snapshot smaller than the list already on screen would collapse the panel
         // to one or two rows for a frame and refill it later - the flash reproduced
@@ -628,7 +639,7 @@ pub(crate) fn commit_provider_results(
             "list-shrunk",
             &format!("query={query} rows={} shown={}", merged.len(), shown.len()),
         );
-        return;
+        return false;
     }
     providers.pending_publish = false;
     let baseline = capture_file_baseline(providers, query);
@@ -708,6 +719,7 @@ pub(crate) fn commit_provider_results(
             &format!("query={query} rows={merged_len} ev_paths={ev_paths}"),
         );
     }
+    true
 }
 
 /// The saved-priority ids a query's rows can be boosted by, including the
@@ -1360,7 +1372,7 @@ mod tests {
         providers.published_query = String::from("perp");
         let results = signal(vec![history_row]);
         let version = results.version();
-        commit_provider_results(
+        let published = commit_provider_results(
             &mut providers,
             "perp",
             &[],
@@ -1374,8 +1386,13 @@ mod tests {
         // The rows the arrow keys are walking must not be swapped out mid-list,
         // and the screen must be marked as belonging to no search generation so
         // the real list returns as soon as history mode closes.
+        assert!(!published, "the commit did not publish");
         assert_eq!(results.version(), version, "history rows must stay");
         assert!(providers.published_query.is_empty());
+        assert!(
+            providers.pending_publish,
+            "a publish is owed once history mode ends, even if the recalled text is unchanged"
+        );
     }
 
     #[test]
@@ -1600,7 +1617,7 @@ mod tests {
         shown.extend((0..10).map(|i| file_row(&format!("everything:or-{i}"))));
         let results = signal(shown);
         let version = results.version();
-        commit_provider_results(
+        let published = commit_provider_results(
             &mut providers,
             "orca",
             &[],
@@ -1610,6 +1627,10 @@ mod tests {
             results,
             signal(false),
             Publish::DeferWhileTyping,
+        );
+        assert!(
+            published,
+            "the escape is a publish: the screen now holds Orca on top"
         );
         assert_ne!(
             results.version(),
@@ -1628,51 +1649,16 @@ mod tests {
         providers.reset(4, Vec::new(), true);
         providers.applications = vec![orca.clone()];
         providers.applications_ready = true;
-        providers.published_query = String::from("orca");
-        providers.published_providers = true;
-        providers.typing_active = true;
-        let mut shown = vec![orca.clone()];
-        shown.extend((0..11).map(|i| file_row(&format!("everything:orca-{i}"))));
-        let results = signal(shown);
-        let version = results.version();
-        commit_provider_results(
-            &mut providers,
-            "orca",
-            &[],
-            signal(String::new()),
-            signal(0_usize),
-            signal(false),
-            results,
-            signal(false),
-            Publish::DeferWhileTyping,
-        );
-        assert_eq!(
-            results.version(),
-            version,
-            "an unchanged head is not worth a second row-tree rebuild"
-        );
-        assert!(providers.pending_publish);
-    }
-
-    #[test]
-    fn a_snapshot_without_a_new_head_waits_for_the_owed_indexer_after_a_pause() {
-        use windui::signal::signal;
-        let orca = application_row("application:orca", "Orca");
-        let mut providers = ProviderResults::default();
-        providers.reset(5, Vec::new(), true);
-        providers.applications = vec![orca.clone()];
-        providers.applications_ready = true;
         // The indexer still owes `orca`; the typing pause already happened, so
-        // neither the typing hold nor the shrink hold applies. The head the
-        // screen shows is the head this snapshot has, so there is nothing new
-        // to escape with: the commit must still wait for the owed provider
-        // instead of publishing the applications half on its own.
+        // neither the typing hold nor the shrink hold applies, and the screen
+        // already shows the head this snapshot has. The commit must still wait
+        // for the owed provider instead of publishing the applications half.
         providers.published_query = String::from("or");
         providers.published_providers = true;
         providers.typing_active = false;
         let results = signal(vec![orca]);
         let version = results.version();
-        commit_provider_results(
+        let published = commit_provider_results(
             &mut providers,
             "orca",
             &[],
@@ -1683,10 +1669,14 @@ mod tests {
             signal(false),
             Publish::DeferWhileTyping,
         );
+        assert!(
+            !published,
+            "the applications half must not publish while the indexer owes this query"
+        );
         assert_eq!(
             results.version(),
             version,
-            "the applications half must not publish while the indexer owes this query"
+            "an unchanged head is not worth a row-tree rebuild"
         );
         assert_eq!(
             providers.published_query, "or",
@@ -1696,6 +1686,46 @@ mod tests {
             providers.pending_publish,
             "the snapshot waits in the vectors for the indexer's answer"
         );
+    }
+
+    #[test]
+    fn a_pinned_row_keeps_the_application_head_from_escaping() {
+        use windui::signal::signal;
+        let orca = application_row("application:orca", "Orca");
+        let pinned = file_row("everything:recalled-file");
+        let mut providers = ProviderResults::default();
+        providers.reset(7, Vec::new(), true);
+        providers.applications = vec![orca];
+        providers.applications_ready = true;
+        // A recalled query pinned the highlight to a file row. The indexer
+        // still owes this query, so the applications-only snapshot does not
+        // contain that row; publishing it would replace the pinned id with the
+        // application head and Enter would launch the wrong row.
+        providers.published_query = String::from("orca");
+        providers.published_providers = true;
+        providers.typing_active = true;
+        let results = signal(vec![pinned]);
+        let version = results.version();
+        let selected_id = signal(String::from("everything:recalled-file"));
+        let published = commit_provider_results(
+            &mut providers,
+            "orca",
+            &[],
+            selected_id,
+            signal(0_usize),
+            signal(true),
+            results,
+            signal(false),
+            Publish::DeferWhileTyping,
+        );
+        assert!(!published, "the escape must wait for the pinned row");
+        assert_eq!(results.version(), version);
+        assert_eq!(
+            selected_id.get(),
+            "everything:recalled-file",
+            "the remembered selection must survive the applications commit"
+        );
+        assert!(providers.pending_publish);
     }
 
     #[test]
@@ -1715,7 +1745,7 @@ mod tests {
         providers.typing_active = false;
         let results = signal(vec![file_row("everything:old-place")]);
         let version = results.version();
-        commit_provider_results(
+        let published = commit_provider_results(
             &mut providers,
             r"c:\tools\cmd",
             &[],
@@ -1726,11 +1756,11 @@ mod tests {
             signal(false),
             Publish::DeferWhileTyping,
         );
-        assert_eq!(
-            results.version(),
-            version,
+        assert!(
+            !published,
             "the owed place must land before any application that matches the same text"
         );
+        assert_eq!(results.version(), version);
         assert_eq!(providers.published_query, r"c:\tools\c");
         assert!(providers.pending_publish);
     }

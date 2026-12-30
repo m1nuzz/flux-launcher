@@ -187,7 +187,7 @@ pub(crate) fn spawn_application_pipeline(
             .iter()
             .map(|entry| entry.id.clone())
             .collect::<Vec<_>>();
-        commit_provider_results(
+        let published = commit_provider_results(
             &mut providers,
             &query_for_applications.get(),
             &priorities,
@@ -204,7 +204,7 @@ pub(crate) fn spawn_application_pipeline(
         // follows the commit: a commit that deferred its snapshot or yielded
         // to the Ctrl+H list left the screen holding another query's rows, and
         // the selected id belongs to those rows.
-        if providers.published_query == query_for_applications.get() {
+        if published {
             let ghost_selected = selected_id_for_applications.get();
             super::refresh_inline_completion(
                 inline_completion_for_applications,

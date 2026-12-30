@@ -20,22 +20,18 @@ pub(crate) fn save_settings(settings: &Settings) -> bool {
     // Unit tests drive real key handlers and settings actions, and those save
     // after a launch or a priority change. Writing to the profile's own
     // settings.json from a test would replace the developer's live settings
-    // (hotkey, history, priorities) with the test fixture's defaults, so every
-    // save in a test binary goes to a per-process temporary file instead.
+    // (hotkey, history, priorities) with the test fixture's defaults, so a test
+    // save reports success without touching disk; the store's own round-trip
+    // tests cover serialization and atomic replacement.
     #[cfg(test)]
-    let saved = settings.save_to(TEST_SETTINGS_PATH.get_or_init(|| {
-        std::env::temp_dir().join(format!(
-            "flux-launcher-test-settings-{}.json",
-            std::process::id()
-        ))
-    }));
+    let saved: std::io::Result<()> = {
+        let _ = settings;
+        Ok(())
+    };
     #[cfg(not(test))]
     let saved = settings.save();
     saved.is_ok()
 }
-
-#[cfg(test)]
-static TEST_SETTINGS_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 pub(crate) fn request_update_check(
     sender: Sender<updater::UpdateCheckResponse>,
