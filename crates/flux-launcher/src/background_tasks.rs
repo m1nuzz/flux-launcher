@@ -200,14 +200,19 @@ pub(crate) fn spawn_application_pipeline(
         );
         // Ghost completion has a single writer per query generation (this
         // pipeline). Refreshing it in every pipeline would flip the hint
-        // as each provider's commit reshuffles the merged top.
-        let ghost_selected = selected_id_for_applications.get();
-        super::refresh_inline_completion(
-            inline_completion_for_applications,
-            &query_for_applications.get(),
-            &providers.applications,
-            &ghost_selected,
-        );
+        // as each provider's commit reshuffles the merged top. The refresh
+        // follows the commit: a commit that deferred its snapshot or yielded
+        // to the Ctrl+H list left the screen holding another query's rows, and
+        // the selected id belongs to those rows.
+        if providers.published_query == query_for_applications.get() {
+            let ghost_selected = selected_id_for_applications.get();
+            super::refresh_inline_completion(
+                inline_completion_for_applications,
+                &query_for_applications.get(),
+                &providers.applications,
+                &ghost_selected,
+            );
+        }
         status_for_applications.set(response.status);
     });
     ApplicationWorker::spawn(application_sender, preferred_ids, settings)

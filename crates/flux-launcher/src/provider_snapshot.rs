@@ -544,7 +544,15 @@ pub(crate) fn commit_provider_results(
     // knows an installed game about ten milliseconds after the letter that names it,
     // and waiting for the file provider to answer as well is what made a fast typist
     // think the search had not caught up.
-    let new_head = unseen_head(&merged, &shown, query);
+    // While the filesystem still owes its probe, the exact place a typed path
+    // names has not landed yet: an application that happens to share the text
+    // must not jump ahead of it. The escape below only exists for providers
+    // that already answered, so the owed probe closes it.
+    let new_head = if providers.path_probe_pending {
+        None
+    } else {
+        unseen_head(&merged, &shown, query)
+    };
     if let Some(head) = new_head {
         // Recorded whether or not the user happens to be typing, because the note is
         // how the shorter publish this predicate allows is told apart from the
@@ -1643,6 +1651,87 @@ mod tests {
             version,
             "an unchanged head is not worth a second row-tree rebuild"
         );
+        assert!(providers.pending_publish);
+    }
+
+    #[test]
+    fn a_snapshot_without_a_new_head_waits_for_the_owed_indexer_after_a_pause() {
+        use windui::signal::signal;
+        let orca = application_row("application:orca", "Orca");
+        let mut providers = ProviderResults::default();
+        providers.reset(5, Vec::new(), true);
+        providers.applications = vec![orca.clone()];
+        providers.applications_ready = true;
+        // The indexer still owes `orca`; the typing pause already happened, so
+        // neither the typing hold nor the shrink hold applies. The head the
+        // screen shows is the head this snapshot has, so there is nothing new
+        // to escape with: the commit must still wait for the owed provider
+        // instead of publishing the applications half on its own.
+        providers.published_query = String::from("or");
+        providers.published_providers = true;
+        providers.typing_active = false;
+        let results = signal(vec![orca]);
+        let version = results.version();
+        commit_provider_results(
+            &mut providers,
+            "orca",
+            &[],
+            signal(String::new()),
+            signal(0_usize),
+            signal(false),
+            results,
+            signal(false),
+            Publish::DeferWhileTyping,
+        );
+        assert_eq!(
+            results.version(),
+            version,
+            "the applications half must not publish while the indexer owes this query"
+        );
+        assert_eq!(
+            providers.published_query, "or",
+            "the screen still belongs to the earlier query, so the key handler keeps settling it"
+        );
+        assert!(
+            providers.pending_publish,
+            "the snapshot waits in the vectors for the indexer's answer"
+        );
+    }
+
+    #[test]
+    fn an_owed_path_probe_keeps_an_application_from_jumping_ahead() {
+        use windui::signal::signal;
+        let app = application_row("application:cmd", "Command Prompt");
+        let mut providers = ProviderResults::default();
+        providers.reset(6, Vec::new(), true);
+        providers.applications = vec![app];
+        providers.applications_ready = true;
+        // The typed path armed the probe and the filesystem has not answered.
+        // The application shares the text and would be the head of a snapshot
+        // published now, ahead of the exact place the user named.
+        providers.expect_path_probe(1_000);
+        providers.published_query = String::from(r"c:\tools\c");
+        providers.published_providers = true;
+        providers.typing_active = false;
+        let results = signal(vec![file_row("everything:old-place")]);
+        let version = results.version();
+        commit_provider_results(
+            &mut providers,
+            r"c:\tools\cmd",
+            &[],
+            signal(String::new()),
+            signal(0_usize),
+            signal(false),
+            results,
+            signal(false),
+            Publish::DeferWhileTyping,
+        );
+        assert_eq!(
+            results.version(),
+            version,
+            "the owed place must land before any application that matches the same text"
+        );
+        assert_eq!(providers.published_query, r"c:\tools\c");
         assert!(providers.pending_publish);
     }
 
