@@ -1141,6 +1141,15 @@ pub(crate) fn register_interval(
             return;
         }
         let mut window_hit_status: Option<String> = None;
+        if history_active {
+            // A keystroke that replaces the Ctrl+H list starts a new search
+            // generation: the row picked while walking the history is not a
+            // pinned choice for this query, and keeping it touched would make
+            // the new snapshot look like it lost a remembered row.
+            selection_touched_for_interval.set(false);
+            selected_index.set(0);
+            selected_id.set(String::new());
+        }
         history_mode_for_interval.set(false);
         show_results_for_interval.set(has_query);
         sequence = sequence.wrapping_add(1);

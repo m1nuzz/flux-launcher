@@ -557,8 +557,9 @@ pub(crate) fn commit_provider_results(
     // at all, and publishing it would make the reconciliation below replace
     // the pinned id with the head row - Enter would then launch the application
     // instead of the row the user chose. Wait for the complete snapshot instead.
-    let pinned_row_missing =
-        selection_touched.get() && !merged.iter().any(|row| row.id == selected_id.get());
+    let pinned_row_missing = selection_touched.get()
+        && !selected_id.get().is_empty()
+        && !merged.iter().any(|row| row.id == selected_id.get());
     let new_head = if providers.path_probe_pending || pinned_row_missing {
         None
     } else {
@@ -1787,6 +1788,60 @@ mod tests {
             "the remembered selection must survive a core-ready partial snapshot"
         );
         assert!(providers.pending_publish);
+
+        // The indexer answers with the pinned row: the snapshot is complete
+        // now, the hold releases and the pinned selection stays on the row.
+        providers.everything = vec![pinned];
+        providers.everything_ready = true;
+        let published = commit_provider_results(
+            &mut providers,
+            "orca",
+            &[],
+            selected_id,
+            signal(0_usize),
+            signal(true),
+            results,
+            signal(false),
+            Publish::DeferWhileTyping,
+        );
+        assert!(published, "the complete snapshot publishes");
+        assert_eq!(
+            selected_id.get(),
+            "everything:recalled-file",
+            "the pinned row is in the list again and keeps the highlight"
+        );
+        assert!(!providers.pending_publish);
+    }
+
+    #[test]
+    fn a_touched_selection_without_an_id_does_not_hold_the_escape() {
+        use windui::signal::signal;
+        let oracle = application_row("application:oracle", "Oracle");
+        let orca = application_row("application:orca", "Orca");
+        let mut providers = ProviderResults::default();
+        providers.reset(9, Vec::new(), true);
+        providers.applications = vec![orca];
+        providers.applications_ready = true;
+        providers.published_query = String::from("or");
+        providers.published_providers = true;
+        providers.typing_active = true;
+        let results = signal(vec![oracle]);
+        let published = commit_provider_results(
+            &mut providers,
+            "orca",
+            &[],
+            signal(String::new()),
+            signal(0_usize),
+            signal(true),
+            results,
+            signal(false),
+            Publish::DeferWhileTyping,
+        );
+        assert!(
+            published,
+            "a touched selection without an id is no pin and must not block the head"
+        );
+        assert_eq!(results.get()[0].id, "application:orca");
     }
 
     #[test]

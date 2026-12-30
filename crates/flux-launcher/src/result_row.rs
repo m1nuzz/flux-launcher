@@ -218,6 +218,12 @@ pub(crate) fn result_row(
             if history_mode.get() {
                 query.set(title.clone());
                 history_mode.set(false);
+                // The history list is gone, and the row picked from it is not a
+                // search result: the highlight must follow the search list's
+                // own top row rather than keep a history id as a pinned choice.
+                selection_touched.set(false);
+                selected_index.set(0);
+                selected_id.set(String::new());
                 return;
             }
             record_query_history(
