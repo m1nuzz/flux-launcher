@@ -176,25 +176,42 @@ pub(crate) fn spawn_application_pipeline(
                     providers.built_in.len() + providers.applications.len()
                 ),
             );
-            let priorities = priorities_for_applications
-                .get()
-                .iter()
-                .map(|entry| entry.id.clone())
-                .collect::<Vec<_>>();
-            commit_provider_results(
-                &mut providers,
-                &query_for_applications.get(),
-                &priorities,
-                selected_id_for_applications,
-                selected_index_for_applications,
-                selection_touched_for_applications,
-                results_for_applications,
-                history_mode_for_applications,
-                Publish::DeferWhileTyping,
-            );
-            // Ghost completion has a single writer per query generation (this
-            // pipeline). Refreshing it in every pipeline would flip the hint
-            // as each provider's commit reshuffles the merged top.
+        }
+        // Even while the indexer still owes this query, the applications half
+        // can reach the screen when it puts a new application on top: the
+        // unseen-head escape inside `commit_provider_results` publishes it at
+        // once, and anything else stays queued in the provider vectors until
+        // the core is ready.
+        let priorities = priorities_for_applications
+            .get()
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>();
+        let published = commit_provider_results(
+            &mut providers,
+            &query_for_applications.get(),
+            &priorities,
+            selected_id_for_applications,
+            selected_index_for_applications,
+            selection_touched_for_applications,
+            results_for_applications,
+            history_mode_for_applications,
+            Publish::DeferWhileTyping,
+        );
+        // Ghost completion has a single writer per query generation (this
+        // pipeline). Refreshing it in every pipeline would flip the hint
+        // as each provider's commit reshuffles the merged top. A commit that
+        // published owns the refresh; a commit that deferred while the screen
+        // already holds this query's rows (for instance after a `Publish::Now`
+        // settle) still has a selected id that belongs to this query, so the
+        // hint follows it. A deferred commit for a different query and the
+        // Ctrl+H list leave another query's rows and selected id on screen, and
+        // neither refreshes the hint.
+        if should_refresh_inline_completion(
+            published,
+            &providers.published_query,
+            &query_for_applications.get(),
+        ) {
             let ghost_selected = selected_id_for_applications.get();
             super::refresh_inline_completion(
                 inline_completion_for_applications,
@@ -202,8 +219,6 @@ pub(crate) fn spawn_application_pipeline(
                 &providers.applications,
                 &ghost_selected,
             );
-        } else {
-            providers.pending_publish = true;
         }
         status_for_applications.set(response.status);
     });
@@ -514,6 +529,7 @@ pub(crate) fn spawn_plugin_pipeline(
         // commit may repaint once more to add the plugin row that the settle
         // could not have shown - a single informative repaint, not a loop.
         providers.answer_plugins();
+        providers.slow_plugins_pending = false;
         *actions_for_plugins.borrow_mut() = response.actions;
         if response.available {
             providers.plugins = response.results;
@@ -588,6 +604,7 @@ pub(crate) fn spawn_native_pipeline(
             return;
         }
         let has_native_results = !response.results.is_empty();
+        providers.slow_native_plugins_pending = false;
         providers.native_plugins = response.results;
         if response.available {
             actions_for_native_plugins
@@ -625,4 +642,26 @@ pub(crate) fn spawn_native_pipeline(
         }
     });
     NativePluginWorker::spawn(native_sender)
+}
+
+/// The applications pipeline is the single writer of the ghost completion hint.
+/// Refresh it when this commit published, or when the screen already holds this
+/// query's rows (for instance after a `Publish::Now` settle). A deferred commit
+/// for another query, or the Ctrl+H list, leaves another query's rows and
+/// selected id on screen and must not change the hint.
+fn should_refresh_inline_completion(published: bool, published_query: &str, query: &str) -> bool {
+    published || published_query == query
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_refresh_inline_completion;
+
+    #[test]
+    fn ghost_completion_refreshes_only_for_the_visible_generation() {
+        assert!(should_refresh_inline_completion(true, "old", "orca"));
+        assert!(should_refresh_inline_completion(false, "orca", "orca"));
+        assert!(!should_refresh_inline_completion(false, "old", "orca"));
+        assert!(!should_refresh_inline_completion(false, "", "orca"));
+    }
 }

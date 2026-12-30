@@ -17,7 +17,20 @@ pub(crate) fn save_settings(settings: &Settings) -> bool {
     let Ok(_save_guard) = settings_save_lock().lock() else {
         return false;
     };
-    settings.save().is_ok()
+    // Unit tests drive real key handlers and settings actions, and those save
+    // after a launch or a priority change. Writing to the profile's own
+    // settings.json from a test would replace the developer's live settings
+    // (hotkey, history, priorities) with the test fixture's defaults, so a test
+    // save reports success without touching disk; the store's own round-trip
+    // tests cover serialization and atomic replacement.
+    #[cfg(test)]
+    let saved: std::io::Result<()> = {
+        let _ = settings;
+        Ok(())
+    };
+    #[cfg(not(test))]
+    let saved = settings.save();
+    saved.is_ok()
 }
 
 pub(crate) fn request_update_check(

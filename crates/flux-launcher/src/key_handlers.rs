@@ -32,6 +32,27 @@ use super::theme_text::{
 use super::ui_constants::ACTION_WINDOW_HEIGHT;
 use super::{plugins, request_scroll, request_viewport_reset};
 
+/// Whether this key press must settle the visible list before it can act on a
+/// row. History cycling (Alt+Up/Down) and Right inside the text move the caret
+/// or the history cursor rather than acting on the rows, so neither publishes a
+/// half-answered snapshot.
+fn settle_needed_for_row_event(
+    event: &KeyEvent,
+    alt_down: bool,
+    query: &str,
+    caret_position: usize,
+    history_active: bool,
+    published_query: &str,
+) -> bool {
+    let history_cycle = alt_down && matches!(event.key, Key::Up | Key::Down);
+    let caret_right = event.key == Key::Right && caret_position != query.chars().count();
+    !history_active
+        && !history_cycle
+        && !caret_right
+        && acts_on_the_selected_row(event)
+        && published_query != query
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn register_key_handlers(
     app: App,
@@ -268,10 +289,16 @@ pub(crate) fn register_key_handlers(
         // path the field still holds the previous text, and publishing then is the
         // collapse-and-refill flash. History rows are excluded: there the list on
         // screen is the point of the keystroke.
-        if !history_mode_for_keys.get()
-            && acts_on_the_selected_row(&event)
-            && providers_for_keys.borrow().published_query != query
-        {
+        // Alt+Up/Down cycles history and Right inside the text moves the caret:
+        // neither acts on the rows on screen, so neither settles the panel.
+        if settle_needed_for_row_event(
+            &event,
+            alt_down,
+            &query,
+            query_caret_position_for_keys.get(),
+            history_mode_for_keys.get(),
+            &providers_for_keys.borrow().published_query,
+        ) {
             let shown_head = current_results
                 .first()
                 .map(|result| result.id.clone())
@@ -286,6 +313,14 @@ pub(crate) fn register_key_handlers(
                 results_for_keys,
                 history_mode_for_keys,
             );
+            if providers_for_keys.borrow().published_query != query {
+                // The settle held its snapshot back (a pinned row or the
+                // calculator answer is still owed), so the rows on screen still
+                // belong to an earlier query. Acting on them would launch that
+                // query's row: consume the key and let the next press act on
+                // the settled list.
+                return true;
+            }
             current_results = results_for_keys.get();
             let complete = providers_for_keys.borrow().snapshot_is_complete();
             super::paint_trace::note(
@@ -410,6 +445,9 @@ pub(crate) fn register_key_handlers(
                 selected_id_for_keys,
                 selection_touched_for_keys,
             );
+            // The recalled query's search list is owed again: the history rows
+            // on screen belong to no search generation.
+            providers_for_keys.borrow_mut().pending_publish = true;
             // The recalled query starts a new list at its first row (see
             // `ScrollTopAnchor`), but a query recalled twice in a row keeps the
             // same list - the restored row still has to be shown.
@@ -441,6 +479,7 @@ pub(crate) fn register_key_handlers(
                     selected_id_for_keys,
                     selection_touched_for_keys,
                 );
+                providers_for_keys.borrow_mut().pending_publish = true;
                 request_scroll(scroll_request_for_keys);
                 request_viewport_reset(viewport_reset_for_keys);
                 return true;
@@ -514,6 +553,7 @@ pub(crate) fn register_key_handlers(
                         selected_id_for_keys,
                         selection_touched_for_keys,
                     );
+                    providers_for_keys.borrow_mut().pending_publish = true;
                     request_scroll(scroll_request_for_keys);
                 }
                 return true;
@@ -595,6 +635,7 @@ pub(crate) fn register_key_handlers(
                                 selected_id_for_keys,
                                 selection_touched_for_keys,
                             );
+                            providers_for_keys.borrow_mut().pending_publish = true;
                             request_scroll(scroll_request_for_keys);
                         }
                         return true;
@@ -785,6 +826,7 @@ pub(crate) fn register_key_handlers(
                             selected_id_for_keys,
                             selection_touched_for_keys,
                         );
+                        providers_for_keys.borrow_mut().pending_publish = true;
                         request_scroll(scroll_request_for_keys);
                     }
                     return true;
@@ -1136,5 +1178,89 @@ mod tests {
         assert_eq!(harness.stats_top.get(), "No data yet.");
         assert_eq!(harness.priorities.get().len(), 1);
         assert_eq!(settings.priority_entries.len(), 1);
+    }
+
+    #[test]
+    fn a_held_settle_consumes_the_acting_key() {
+        let mut harness = harness();
+        let stale_row = application_row(
+            "application:target:c:\\program files\\oracle\\oracle.exe",
+            "Oracle",
+            r"C:\Program Files\Oracle\oracle.exe",
+        );
+        harness.query.set(String::from("1+1"));
+        harness.providers.borrow_mut().published_query = String::from("or");
+        harness.providers.borrow_mut().reset(1, Vec::new(), true);
+        harness.results.set(vec![stale_row.clone()]);
+        harness.selected_id.set(stale_row.id.clone());
+
+        assert!(press(&mut harness.handler, Key::Enter));
+        assert_eq!(harness.results.get(), vec![stale_row]);
+        assert_eq!(harness.providers.borrow().published_query, "or");
+        assert!(
+            harness.settings.read().unwrap().launch_counts.is_empty(),
+            "Enter must not launch a row from the previous query while the calculator answer is owed"
+        );
+    }
+
+    #[test]
+    fn settle_skips_history_cycling_and_caret_movement() {
+        let enter = KeyEvent {
+            key: Key::Enter,
+            pressed: true,
+            shift: false,
+            ctrl: false,
+        };
+        assert!(settle_needed_for_row_event(
+            &enter, false, "or", 2, false, "o"
+        ));
+        assert!(
+            !settle_needed_for_row_event(&enter, false, "or", 2, true, "o"),
+            "the Ctrl+H list owns the screen"
+        );
+        assert!(
+            !settle_needed_for_row_event(&enter, false, "or", 2, false, "or"),
+            "the panel already shows this generation"
+        );
+
+        let up = KeyEvent {
+            key: Key::Up,
+            pressed: true,
+            shift: false,
+            ctrl: false,
+        };
+        assert!(settle_needed_for_row_event(&up, false, "or", 2, false, "o"));
+        assert!(
+            !settle_needed_for_row_event(&up, true, "or", 2, false, "o"),
+            "Alt+Up cycles history instead of acting on rows"
+        );
+        assert!(
+            !settle_needed_for_row_event(&up, true, "or", 2, false, "or"),
+            "a history cycle never settles even when the query matches"
+        );
+
+        let right = KeyEvent {
+            key: Key::Right,
+            pressed: true,
+            shift: false,
+            ctrl: false,
+        };
+        assert!(
+            !settle_needed_for_row_event(&right, false, "or", 0, false, "o"),
+            "Right inside the text only moves the caret"
+        );
+        assert!(
+            settle_needed_for_row_event(&right, false, "or", 2, false, "o"),
+            "Right at the end of the field acts on the selected row"
+        );
+        let home = KeyEvent {
+            key: Key::Home,
+            pressed: true,
+            shift: false,
+            ctrl: false,
+        };
+        assert!(!settle_needed_for_row_event(
+            &home, false, "or", 0, false, "o"
+        ));
     }
 }
