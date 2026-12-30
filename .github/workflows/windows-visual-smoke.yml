@@ -123,6 +123,12 @@ on:
         default: false
         type: boolean
 
+      translucent_tb_launch_smoke:
+        description: "安装 TranslucentTB 并验证搜索结果按 Enter 启动 MSIX 应用"
+        required: false
+        default: false
+        type: boolean
+
       resource_profile_smoke:
         description: "执行有界重复查询资源测试并记录内存和 CPU 样本"
         required: false
@@ -191,6 +197,56 @@ jobs:
       - name: 启用 DWM 效果并收集预检诊断
         shell: pwsh
         run: ./scripts/enable-dwm-smoke.ps1 -OutputDirectory ./artifacts/mica-smoke
+
+      - name: 安装并识别 TranslucentTB MSIX
+        if: ${{ inputs.translucent_tb_launch_smoke == true }}
+        shell: pwsh
+        run: |
+          $evidenceDirectory = "./artifacts/mica-smoke"
+          New-Item -ItemType Directory -Force -Path $evidenceDirectory | Out-Null
+          $evidencePath = Join-Path $evidenceDirectory "translucenttb-install.log"
+          $installOutput = & winget install `
+            --id CharlesMilette.TranslucentTB `
+            --exact `
+            --source winget `
+            --silent `
+            --accept-source-agreements `
+            --accept-package-agreements `
+            --disable-interactivity 2>&1
+          $installExitCode = $LASTEXITCODE
+          $installOutput | Tee-Object -FilePath $evidencePath
+          if ($installExitCode -ne 0) {
+            throw "winget could not install TranslucentTB (exit=$installExitCode)."
+          }
+
+          $package = Get-AppxPackage -Name "*TranslucentTB*" |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
+          if ($null -eq $package) {
+            throw "TranslucentTB winget installation completed, but no registered MSIX package was found."
+          }
+
+          $startApp = Get-StartApps |
+            Where-Object { $_.AppID -like "$($package.PackageFamilyName)!*" } |
+            Select-Object -First 1
+          if ($null -eq $startApp) {
+            throw "No Start app AUMID was registered for TranslucentTB package $($package.PackageFamilyName)."
+          }
+
+          $manifest = Get-AppxPackageManifest -Package $package.PackageFullName
+          $applicationId = $startApp.AppID.Substring($startApp.AppID.LastIndexOf("!") + 1)
+          $application = @($manifest.Package.Applications.Application) |
+            Where-Object { $_.Id -eq $applicationId } |
+            Select-Object -First 1
+          if ($null -eq $application -or [string]::IsNullOrWhiteSpace($application.Executable)) {
+            throw "Could not resolve the executable for TranslucentTB AUMID $($startApp.AppID)."
+          }
+
+          "FLUX_TRANSLUCENT_TB_AUMID=$($startApp.AppID)" >> $env:GITHUB_ENV
+          "FLUX_TRANSLUCENT_TB_PROCESS=$([System.IO.Path]::GetFileNameWithoutExtension($application.Executable))" >> $env:GITHUB_ENV
+          "package=$($package.PackageFullName)`naumid=$($startApp.AppID)`nexecutable=$($application.Executable)" |
+            Add-Content -LiteralPath $evidencePath
+          Write-Host "TranslucentTB MSIX ready: aumid=$($startApp.AppID) executable=$($application.Executable)"
 
       - name: 验证首次 Everything 安装提示
         if: ${{ inputs.everything_install_prompt_smoke == true }}
@@ -293,6 +349,13 @@ jobs:
 
           if ("${{ inputs.skip_launch_process_smoke }}" -eq "true") {
             $captureParams.SkipLaunchProcessSmoke = $true
+          }
+
+          if ("${{ inputs.translucent_tb_launch_smoke }}" -eq "true") {
+            $captureParams.PackagedAppLaunchSmoke = $true
+            $captureParams.PackagedAppQuery = "TranslucentTB"
+            $captureParams.PackagedAppUserModelId = "$env:FLUX_TRANSLUCENT_TB_AUMID"
+            $captureParams.PackagedAppProcessName = "$env:FLUX_TRANSLUCENT_TB_PROCESS"
           }
 
           if ("${{ inputs.resource_profile_smoke }}" -eq "true") {

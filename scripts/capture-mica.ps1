@@ -20,6 +20,10 @@
     [switch]$PowerShellSmoke,
     [switch]$CalculatorSmoke,
     [switch]$CalculatorPolicySmoke,
+    [switch]$PackagedAppLaunchSmoke,
+    [string]$PackagedAppQuery = "",
+    [string]$PackagedAppUserModelId = "",
+    [string]$PackagedAppProcessName = "",
     [switch]$ObsidianIconSmoke,
     [switch]$QueryClearOnReopenSmoke,
     [switch]$QueryResponsivenessSmoke,
@@ -48,6 +52,13 @@
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($PackagedAppLaunchSmoke -and
+    ([string]::IsNullOrWhiteSpace($PackagedAppQuery) -or
+        [string]::IsNullOrWhiteSpace($PackagedAppUserModelId) -or
+        [string]::IsNullOrWhiteSpace($PackagedAppProcessName))) {
+    throw "Packaged app launch smoke requires the app query, installed package AUMID, and executable name."
+}
 
 # 烟雾测试必须与产品处于同一坐标空间。pwsh.exe 默认 DPI 不感知：此时
 # GetClientRect/GetWindowRect 返回被显示缩放折算过的虚拟坐标，而 GetDpiForWindow
@@ -615,6 +626,7 @@ $folderFixtureRoot = Join-Path $env:TEMP $folderFixtureName
 New-Item -ItemType Directory -Force -Path $folderFixtureRoot | Out-Null
 $compactFixtureTarget = Join-Path $env:TEMP ("FluxLauncherCompactAppFixture_{0}.cmd" -f $PID)
 Set-Content -Encoding ascii -Path $compactFixtureTarget -Value "@echo off`r`nexit /b 0"
+$packagedAppFixtureRoot = $null
 $compactAppProbePath = Join-Path $OutputDirectory "compact-application-probe.log"
 Remove-Item $compactAppProbePath -Force -ErrorAction SilentlyContinue
 $iconProbePath = Join-Path $OutputDirectory "icon-probe.log"
@@ -657,6 +669,18 @@ $wabFixtureNames = @(
 )
 $shortcutShell = New-Object -ComObject WScript.Shell
 $absoluteExecutable = [System.IO.Path]::GetFullPath($Executable)
+if ($PackagedAppLaunchSmoke) {
+    $packagedAppFixtureRoot = Join-Path $env:APPDATA ("Microsoft\Windows\Start Menu\Programs\Flux Packaged App Smoke-{0}" -f $PID)
+    New-Item -ItemType Directory -Force -Path $packagedAppFixtureRoot | Out-Null
+    $safePackagedAppQuery = $PackagedAppQuery -replace '[<>:"/\\|?*]', "_"
+    $packagedAppShortcutPath = Join-Path $packagedAppFixtureRoot ("{0}.lnk" -f $safePackagedAppQuery)
+    $packagedAppShortcut = $shortcutShell.CreateShortcut($packagedAppShortcutPath)
+    $packagedAppShortcut.TargetPath = Join-Path $env:WINDIR "explorer.exe"
+    $packagedAppShortcut.Arguments = "shell:AppsFolder\$PackagedAppUserModelId"
+    $packagedAppShortcut.WorkingDirectory = $env:WINDIR
+    $packagedAppShortcut.Description = "Packaged app Enter launch smoke fixture for $PackagedAppUserModelId"
+    $packagedAppShortcut.Save()
+}
 foreach ($fixtureName in $wabFixtureNames) {
     $shortcut = $shortcutShell.CreateShortcut((Join-Path $wabFixtureRoot $fixtureName))
     if ($fixtureName -eq "LM Studio.lnk") {
@@ -1693,7 +1717,9 @@ try {
     # separately and the first one intentionally opens confirmation mode instead
     # of dispatching a shell launch.
     $enterHideQuery = "zq7launchprobe"
-    $navigationProbeQuery = if ($NavigationCycles -gt 0 -and $NavigationQuery.Trim().Length -gt 0) {
+    $navigationProbeQuery = if ($PackagedAppLaunchSmoke) {
+        $PackagedAppQuery
+    } elseif ($NavigationCycles -gt 0 -and $NavigationQuery.Trim().Length -gt 0) {
         $NavigationQuery.Trim()
     } else {
         $enterHideQuery
@@ -2224,7 +2250,9 @@ try {
         throw "Enter launch smoke could not restore Flux as the foreground window before selection."
     }
     [FluxWallpaper]::SendMessage($launcherHandle, $wmKeyDown, [UIntPtr]::new(0x24), [IntPtr]::Zero) | Out-Null
-    [FluxWallpaper]::SendMessage($launcherHandle, $wmKeyDown, [UIntPtr]::new(0x28), [IntPtr]::Zero) | Out-Null
+    if (!$PackagedAppLaunchSmoke) {
+        [FluxWallpaper]::SendMessage($launcherHandle, $wmKeyDown, [UIntPtr]::new(0x28), [IntPtr]::Zero) | Out-Null
+    }
     Start-Sleep -Milliseconds 350
     Save-Screenshot "keyboard-selection.png"
     Start-Sleep -Milliseconds 100
@@ -2247,6 +2275,46 @@ try {
         }
         Start-Sleep -Milliseconds 20
     }
+    $packagedAppTarget = ""
+    $packagedAppProcessIdsBefore = @()
+    $packagedAppProcessIdsAfter = @()
+    $packagedAppLaunchProbe = !$PackagedAppLaunchSmoke
+    if ($PackagedAppLaunchSmoke) {
+        $installedStartApp = @(
+            Get-StartApps | Where-Object { $_.AppID -ieq $PackagedAppUserModelId }
+        ) | Select-Object -First 1
+        if ($null -eq $installedStartApp) {
+            throw "Packaged app launch smoke could not find installed Start app AUMID '$PackagedAppUserModelId'."
+        }
+        $escapedQuery = [regex]::Escape($PackagedAppQuery)
+        $packagedAppProbePattern = "^query=$escapedQuery`ttitle=.*`tid=application:.*`ttarget=(?<target>.+)$"
+        $packagedAppProbeDeadline = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $packagedAppProbeDeadline -and !$packagedAppTarget) {
+            if (Test-Path $compactAppProbePath) {
+                foreach ($probeLine in @(Get-Content $compactAppProbePath)) {
+                    if ($probeLine -match $packagedAppProbePattern) {
+                        $packagedAppTarget = [string]$Matches["target"]
+                        break
+                    }
+                }
+            }
+            if (!$packagedAppTarget) {
+                Start-Sleep -Milliseconds 100
+            }
+        }
+        if (!$packagedAppTarget -or
+            [System.IO.Path]::GetExtension($packagedAppTarget) -ine ".lnk" -or
+            !(Test-Path -LiteralPath $packagedAppTarget -PathType Leaf)) {
+            throw "Packaged app was not returned as an existing Start Menu shortcut by Flux. query=$PackagedAppQuery, aumid=$PackagedAppUserModelId, target=$packagedAppTarget, probe=$compactAppProbePath"
+        }
+        $packagedAppProcessIdsBefore = @(
+            Get-Process -Name $PackagedAppProcessName -ErrorAction SilentlyContinue |
+                Select-Object -ExpandProperty Id
+        )
+        if ($packagedAppProcessIdsBefore.Count -gt 0) {
+            throw "Packaged app was already running before the Enter launch probe. process_name=$PackagedAppProcessName, pids=$($packagedAppProcessIdsBefore -join ',')"
+        }
+    }
     # Send Enter to the exact launcher HWND after direct Home/Down selection. This
     # keeps the ordering assertion deterministic while the surrounding smoke suite
     # already covers real keyboard input and global hotkey restoration.
@@ -2259,17 +2327,45 @@ try {
     # process-created trace may arrive more than 1 second after dispatch, so a fixed
     # 500ms sample can report a false negative even though the launch succeeds.
     $enterTraceLines = @()
-    $enterProcessCreatedDeadline = (Get-Date).AddSeconds(6)
+    $enterWaitSeconds = if ($PackagedAppLaunchSmoke) { 15 } else { 6 }
+    $enterProcessCreatedDeadline = (Get-Date).AddSeconds($enterWaitSeconds)
     while ((Get-Date) -lt $enterProcessCreatedDeadline) {
         $enterTraceLines = if (Test-Path $launchTracePath) {
             @(Get-Content $launchTracePath | Select-Object -Skip $traceBeforeEnterCount)
         } else {
             @()
         }
-        if ($enterTraceLines | Where-Object { $_ -match "`tprocess-created$" }) {
+        if ($PackagedAppLaunchSmoke) {
+            $packagedAppProcessIdsAfter = @(
+                Get-Process -Name $PackagedAppProcessName -ErrorAction SilentlyContinue |
+                    Select-Object -ExpandProperty Id
+            )
+            $newPackagedAppProcessIds = @(
+                $packagedAppProcessIdsAfter | Where-Object { $_ -notin $packagedAppProcessIdsBefore }
+            )
+            if ($newPackagedAppProcessIds.Count -gt 0) {
+                $packagedAppLaunchProbe = $true
+            }
+        }
+        if ($packagedAppLaunchProbe -or
+            (!$PackagedAppLaunchSmoke -and
+                ($enterTraceLines | Where-Object { $_ -match "`tprocess-created$" }))) {
             break
         }
         Start-Sleep -Milliseconds 100
+    }
+    if ($PackagedAppLaunchSmoke) {
+        $packagedAppProcessIdsAfter = @(
+            Get-Process -Name $PackagedAppProcessName -ErrorAction SilentlyContinue |
+                Where-Object { $packagedAppProcessIdsBefore -notcontains $_.Id } |
+                Select-Object -ExpandProperty Id
+        )
+        $packagedAppLaunchProbe = $packagedAppProcessIdsAfter.Count -gt 0
+        Write-Host "Packaged app launch probe: aumid=$PackagedAppUserModelId target=$packagedAppTarget new_pids=$($packagedAppProcessIdsAfter -join ',')"
+        if (!$packagedAppLaunchProbe) {
+            $tracePreview = ($enterTraceLines -join ' | ')
+            throw "Packaged app did not start after Flux Enter. aumid=$PackagedAppUserModelId, process_name=$PackagedAppProcessName, trace=$tracePreview"
+        }
     }
     $launchDispatchLine = $enterTraceLines | Where-Object { $_ -match "`tlaunch-dispatch$" } | Select-Object -First 1
     $processCreatedLine = $enterTraceLines | Where-Object { $_ -match "`tprocess-created$" } | Select-Object -First 1
@@ -3314,6 +3410,10 @@ try {
         EnterLaunchDispatchTimestamp = $launchDispatchTimestamp
         EnterProcessCreatedTimestamp = $processCreatedTimestamp
         EnterHideQuery = $enterHideQuery
+        PackagedAppLaunchProbe = $packagedAppLaunchProbe
+        PackagedAppUserModelId = $PackagedAppUserModelId
+        PackagedAppTarget = $packagedAppTarget
+        PackagedAppProcessIdsAfter = @($packagedAppProcessIdsAfter)
         LaunchProcessCreationProbe = $SkipLaunchProcessSmoke -or $launchProcessCreationProbe
         LaunchProbeQuery = $launchProbeQuery
         LaunchProbeDispatchObserved = $launchProbeDispatchObserved
@@ -3343,6 +3443,9 @@ finally {
     }
     if (Test-Path $wabFixtureRoot) {
         Remove-Item -Recurse -Force $wabFixtureRoot
+    }
+    if ($packagedAppFixtureRoot -and (Test-Path -LiteralPath $packagedAppFixtureRoot)) {
+        Remove-Item -LiteralPath $packagedAppFixtureRoot -Recurse -Force
     }
     if (Test-Path $folderFixtureRoot) {
         Remove-Item -Recurse -Force $folderFixtureRoot

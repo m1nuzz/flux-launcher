@@ -125,9 +125,25 @@ pub fn open_file_location(path: &str) -> bool {
 #[cfg(windows)]
 fn shell_execute(verb: &str, target: &str, arguments: Option<&str>) -> bool {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HWND};
-    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::Foundation::{CloseHandle, HWND, RPC_E_CHANGED_MODE};
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let com_apartment = match ShellComApartment::initialize() {
+        Ok(apartment) => apartment,
+        Err(error) if error.code() == RPC_E_CHANGED_MODE => ShellComApartment {
+            uninitialize_on_drop: false,
+        },
+        Err(error) => {
+            trace_launch_event(&format!(
+                "shell-com-init-failed:{:08X}",
+                error.code().0 as u32
+            ));
+            return false;
+        }
+    };
 
     let directory = Path::new(target)
         .parent()
@@ -165,7 +181,7 @@ fn shell_execute(verb: &str, target: &str, arguments: Option<&str>) -> bool {
     trace_launch_event("shell-execute-start");
     let mut execute_info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
         hwnd: HWND::default(),
         lpVerb: PCWSTR(verb.as_ptr()),
         lpFile: PCWSTR(target.as_ptr()),
@@ -175,9 +191,11 @@ fn shell_execute(verb: &str, target: &str, arguments: Option<&str>) -> bool {
         ..Default::default()
     };
 
-    let success = unsafe { ShellExecuteExW(&mut execute_info).is_ok() };
-    if !success {
-        trace_launch_event("shell-execute-failed");
+    if let Err(error) = unsafe { ShellExecuteExW(&mut execute_info) } {
+        trace_launch_event(&format!(
+            "shell-execute-failed:{:08X}",
+            error.code().0 as u32
+        ));
         return false;
     }
     if !execute_info.hProcess.is_invalid() {
@@ -188,7 +206,38 @@ fn shell_execute(verb: &str, target: &str, arguments: Option<&str>) -> bool {
     } else {
         trace_launch_event("shell-return");
     }
+    drop(com_apartment);
     true
+}
+
+#[cfg(windows)]
+struct ShellComApartment {
+    uninitialize_on_drop: bool,
+}
+
+#[cfg(windows)]
+impl ShellComApartment {
+    fn initialize() -> windows::core::Result<Self> {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+        }
+        Ok(Self {
+            uninitialize_on_drop: true,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ShellComApartment {
+    fn drop(&mut self) {
+        if self.uninitialize_on_drop {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -284,6 +333,14 @@ fn sanitize_profile_detail(detail: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::{clean_shell_target, sanitize_profile_detail, write_query_profile_line};
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_com_apartment_can_be_initialized_and_released() {
+        let apartment = super::ShellComApartment::initialize()
+            .expect("Shell launch worker must be able to initialize COM");
+        drop(apartment);
+    }
 
     #[test]
     fn clean_shell_target_removes_outer_quotes_and_whitespace() {
