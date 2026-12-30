@@ -602,6 +602,19 @@ pub(crate) fn commit_provider_results(
             &format!("query={query} rows={} owed=core", merged.len()),
         );
         return false;
+    } else if defer && pinned_row_missing && !providers.snapshot_is_complete() {
+        // The user recalled a query with a pinned row, and a provider still
+        // owes the row that pin belongs to (the indexer, typically). Even when
+        // the core is ready through built-in rows, publishing this partial
+        // snapshot would drop the pinned row from the list and overwrite the
+        // remembered selection with the head - Enter would launch the wrong
+        // row. Wait for the complete snapshot instead.
+        providers.pending_publish = true;
+        super::paint_trace::note(
+            "list-deferred",
+            &format!("query={query} rows={} owed=pinned", merged.len()),
+        );
+        return false;
     } else if hold && providers.published_query == query && providers.published_providers {
         // This keystroke is already on screen and the user is still typing. A
         // second publish for the same query would rebuild every row again - the
@@ -1724,6 +1737,54 @@ mod tests {
             selected_id.get(),
             "everything:recalled-file",
             "the remembered selection must survive the applications commit"
+        );
+        assert!(providers.pending_publish);
+    }
+
+    #[test]
+    fn a_pinned_row_waits_for_the_indexer_even_when_built_in_rows_make_the_core_ready() {
+        use windui::signal::signal;
+        let charmap = SearchResult {
+            id: String::from("system:charmap"),
+            title: String::from("Character Map"),
+            subtitle: String::from("Windows System"),
+            kind: ResultKind::Command,
+            source: ResultSource::BuiltIn,
+            target: Some(String::from("charmap.exe")),
+        };
+        let pinned = file_row("everything:recalled-file");
+        let mut providers = ProviderResults::default();
+        // Built-in rows make `core_ready()` pass while the indexer still owes
+        // the pinned row, and the typing pause already happened.
+        providers.reset(8, vec![charmap], true);
+        providers.applications = vec![application_row("application:orca", "Orca")];
+        providers.applications_ready = true;
+        providers.published_query = String::from("or");
+        providers.published_providers = true;
+        providers.typing_active = false;
+        let results = signal(vec![pinned.clone(), file_row("everything:old")]);
+        let version = results.version();
+        let selected_id = signal(String::from("everything:recalled-file"));
+        let published = commit_provider_results(
+            &mut providers,
+            "orca",
+            &[],
+            selected_id,
+            signal(0_usize),
+            signal(true),
+            results,
+            signal(false),
+            Publish::DeferWhileTyping,
+        );
+        assert!(
+            !published,
+            "a partial snapshot without the pinned row must not replace the list"
+        );
+        assert_eq!(results.version(), version);
+        assert_eq!(
+            selected_id.get(),
+            "everything:recalled-file",
+            "the remembered selection must survive a core-ready partial snapshot"
         );
         assert!(providers.pending_publish);
     }

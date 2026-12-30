@@ -200,11 +200,14 @@ pub(crate) fn spawn_application_pipeline(
         );
         // Ghost completion has a single writer per query generation (this
         // pipeline). Refreshing it in every pipeline would flip the hint
-        // as each provider's commit reshuffles the merged top. The refresh
-        // follows the commit: a commit that deferred its snapshot or yielded
-        // to the Ctrl+H list left the screen holding another query's rows, and
-        // the selected id belongs to those rows.
-        if published {
+        // as each provider's commit reshuffles the merged top. A commit that
+        // published owns the refresh; a commit that deferred while the screen
+        // already holds this query's rows (for instance after a `Publish::Now`
+        // settle) still has a selected id that belongs to this query, so the
+        // hint follows it. A deferred commit for a different query and the
+        // Ctrl+H list leave another query's rows and selected id on screen, and
+        // neither refreshes the hint.
+        if published || providers.published_query == query_for_applications.get() {
             let ghost_selected = selected_id_for_applications.get();
             super::refresh_inline_completion(
                 inline_completion_for_applications,

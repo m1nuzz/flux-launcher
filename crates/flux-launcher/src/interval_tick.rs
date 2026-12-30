@@ -314,6 +314,7 @@ pub(crate) fn register_interval(
     let mut slow_sent_sequence: u64 = 0;
     let mut path_probe_sent_sequence: u64 = 0;
     let mut last_fitted_height: i32 = 0;
+    let mut last_history_mode = false;
     let visual_preview_process = visual_preview_slot;
     let visual_preview_for_frame = Rc::clone(&visual_preview_process);
     let mut last_visual_preview_request: Option<(u16, u16)> = None;
@@ -821,6 +822,15 @@ pub(crate) fn register_interval(
         }
         let next_query = query_for_interval.get();
         let now_ms = search_clock.elapsed().as_millis() as u64;
+        let history_active = history_mode_for_interval.get();
+        if last_history_mode && !history_active {
+            // The Ctrl+H list was just closed by a recall or a click. The rows
+            // on screen are history rows and belong to no search generation, so
+            // the current query's list is owed again even when the recalled
+            // text is identical to the one already in the field.
+            providers_for_interval.borrow_mut().pending_publish = true;
+        }
+        last_history_mode = history_active;
         let auto_enable_now = settings_for_interval_geometry
             .read()
             .map(|settings| settings.auto_enable_everything)
@@ -1056,11 +1066,12 @@ pub(crate) fn register_interval(
                 providers.path_probe_budget_spent(now_ms) && providers.core_ready();
             let plugin_gate_opened =
                 providers.plugins_budget_spent(now_ms) && providers.core_ready();
-            if (providers.pending_publish
-                && providers.core_ready()
-                && (query_is_quiet || providers.everything_local_exact))
-                || probe_gate_opened
-                || plugin_gate_opened
+            if !history_active
+                && ((providers.pending_publish
+                    && providers.core_ready()
+                    && (query_is_quiet || providers.everything_local_exact))
+                    || probe_gate_opened
+                    || plugin_gate_opened)
             {
                 let priority_ids = priorities_for_interval
                     .get()
