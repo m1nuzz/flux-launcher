@@ -735,7 +735,7 @@ fn application_result(path: PathBuf, source: &str) -> Option<SearchResult> {
 fn packaged_application_result(title: &str, user_model_id: &str) -> Option<SearchResult> {
     let title = title.trim();
     let user_model_id = user_model_id.trim();
-    if title.is_empty() || user_model_id.is_empty() {
+    if title.is_empty() || !is_apps_folder_user_model_id(user_model_id) {
         return None;
     }
     let target = format!("shell:AppsFolder\\{user_model_id}");
@@ -749,6 +749,10 @@ fn packaged_application_result(title: &str, user_model_id: &str) -> Option<Searc
         source: ResultSource::ApplicationCatalog,
         target: Some(target),
     })
+}
+
+fn is_apps_folder_user_model_id(user_model_id: &str) -> bool {
+    !user_model_id.is_empty() && !user_model_id.contains(['\\', '/'])
 }
 
 #[cfg(windows)]
@@ -1008,6 +1012,15 @@ mod tests {
             result.target.as_deref(),
             Some("shell:AppsFolder\\legacy-app-id")
         );
+    }
+
+    #[test]
+    fn apps_folder_result_rejects_executable_path_returned_as_app_id() {
+        assert!(packaged_application_result(
+            "Everything",
+            r"D:\Program Files\Everything\Everything.exe"
+        )
+        .is_none());
     }
 
     #[test]
