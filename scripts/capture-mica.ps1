@@ -1624,8 +1624,19 @@ try {
         }
     }
     if ($CalculatorSmoke) {
+        # Earlier probes may have left the launcher focused on a result or another
+        # control. Explicitly focus the search box before replacing its contents;
+        # otherwise WScript.SendKeys can append to the previous query on hosted CI.
+        [FluxWallpaper]::SetForegroundWindow($launcherHandle) | Out-Null
+        $shell.AppActivate($process.Id) | Out-Null
+        [FluxWallpaper]::SetCursorPos($searchX, $searchY) | Out-Null
+        [FluxWallpaper]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        [FluxWallpaper]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 150
         $shell.SendKeys("^a")
+        Start-Sleep -Milliseconds 100
         $shell.SendKeys("{BACKSPACE}")
+        Start-Sleep -Milliseconds 100
         # WScript.Shell.SendKeys treats plus as a Shift modifier; escape it
         # so the application receives the literal expression `1+1`.
         $shell.SendKeys("1{+}1")
@@ -1669,8 +1680,16 @@ try {
         if (Test-Path $queryProbePath) {
             Clear-Content -Path $queryProbePath -ErrorAction SilentlyContinue
         }
+        [FluxWallpaper]::SetForegroundWindow($launcherHandle) | Out-Null
+        $shell.AppActivate($process.Id) | Out-Null
+        [FluxWallpaper]::SetCursorPos($searchX, $searchY) | Out-Null
+        [FluxWallpaper]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        [FluxWallpaper]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 150
         $shell.SendKeys("^a")
+        Start-Sleep -Milliseconds 100
         $shell.SendKeys("{BACKSPACE}")
+        Start-Sleep -Milliseconds 100
         $shell.SendKeys("2026-08")
         Start-Sleep -Milliseconds 700
         Save-Screenshot "calculator-date-like.png"
