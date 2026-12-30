@@ -15,6 +15,7 @@ use crate::icons::{
 };
 use crate::icons::{tray_icon, window_icon};
 use crate::keyboard::{history_cursor_step, is_run_as_admin_key, select_history_result};
+use crate::plugins::PluginAction;
 use crate::query::{
     merge_application_duplicates, normalize_built_in_executable_targets,
     preserve_everything_file_order, should_publish_initial_query_results, synthesize_path_result,
@@ -568,6 +569,44 @@ fn system_results_only_offer_open_and_copy_name_actions() {
     assert_eq!(actions.len(), 2);
     assert!(matches!(actions[0].kind, ActionKind::Open));
     assert!(matches!(actions[1].kind, ActionKind::CopyName));
+}
+
+#[test]
+fn system_command_actions_cannot_bypass_confirmation_from_action_menu() {
+    let command_ids = [
+        "system-command:shutdown",
+        "system-command:restart",
+        "system-command:sign-out",
+        "system-command:lock",
+        "system-command:sleep",
+        "system-command:hibernate",
+    ];
+
+    for id in command_ids {
+        let result = SearchResult {
+            id: id.to_owned(),
+            title: String::from("System command"),
+            subtitle: String::new(),
+            kind: ResultKind::Command,
+            source: ResultSource::BuiltIn,
+            target: None,
+        };
+        let plugin_actions = std::collections::HashMap::from([(
+            id.to_owned(),
+            PluginAction::RunCommand {
+                program: String::from("shutdown.exe"),
+                arguments: String::from("/s"),
+            },
+        )]);
+
+        let actions = actions_for_result(&result, &plugin_actions);
+        assert!(
+            actions
+                .iter()
+                .all(|action| !matches!(action.kind, ActionKind::RunPlugin(_))),
+            "{id} must not expose direct execution in the action menu"
+        );
+    }
 }
 
 #[test]
