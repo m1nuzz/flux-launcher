@@ -9,6 +9,7 @@ use flux_core::Settings;
 use windui::app::{WindowPositionHandle, WindowSizeHandle};
 use windui::prelude::*;
 
+use crate::applications::ApplicationWorker;
 use crate::i18n::I18nHub;
 use crate::icons::tray_icon;
 use crate::settings_state::set_game_mode;
@@ -27,6 +28,10 @@ pub(crate) struct TrayContext {
     pub(crate) window_position: WindowPositionHandle,
     pub(crate) launcher_width: Signal<u16>,
     pub(crate) launcher_height: Signal<u16>,
+    pub(crate) application_worker: ApplicationWorker,
+    pub(crate) query: Signal<String>,
+    pub(crate) current_sequence: Signal<u64>,
+    pub(crate) status: Signal<String>,
 }
 
 /// 构建托盘图标与菜单，注册左键点击、显示、设置、游戏模式与退出项。
@@ -42,6 +47,10 @@ pub(crate) fn build_tray(context: TrayContext) -> Tray {
         window_position,
         launcher_width,
         launcher_height,
+        application_worker,
+        query,
+        current_sequence,
+        status,
     } = context;
 
     let settings_for_tray_toggle = Arc::clone(&shared_settings);
@@ -60,6 +69,10 @@ pub(crate) fn build_tray(context: TrayContext) -> Tray {
     let size_for_settings = window_size.clone();
     let position_for_settings = window_position.clone();
     let settings_for_settings_position = Arc::clone(&shared_settings);
+    let application_worker_for_refresh = application_worker;
+    let query_for_refresh = query;
+    let current_sequence_for_refresh = current_sequence;
+    let status_for_refresh = status;
     Tray::new()
         .tooltip("Flux Launcher CN")
         .icon_rgba(16, 16, &tray_icon())
@@ -119,6 +132,15 @@ pub(crate) fn build_tray(context: TrayContext) -> Tray {
                     // Keep the request after show as well because the native show lifecycle
                     // may consume a stale compact-size request from the previous hide.
                     size_for_settings.set(SETTINGS_WINDOW_WIDTH, SETTINGS_WINDOW_HEIGHT);
+                },
+            ),
+            TrayMenuItem::separator(),
+            TrayMenuItem::item(
+                i18n_hub.tr(|| t!("tray.refresh_applications").into_owned()),
+                move |_| {
+                    status_for_refresh.set(t!("applications.refresh_started").into_owned());
+                    application_worker_for_refresh
+                        .refresh(current_sequence_for_refresh.get(), query_for_refresh.get());
                 },
             ),
             TrayMenuItem::separator(),

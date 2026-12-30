@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use flux_core::{matches_search_text, rank_results, ResultKind, ResultSource, SearchResult};
 use windui::prelude::Sender;
@@ -11,6 +12,7 @@ use windui::prelude::Sender;
 const MAX_APPLICATION_RESULTS: usize = 16;
 const MAX_CATALOG_ENTRIES: usize = 4096;
 const MAX_SCAN_DEPTH: usize = 8;
+const APPLICATION_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct ApplicationResponse {
@@ -24,6 +26,7 @@ pub struct ApplicationResponse {
 struct ApplicationRequest {
     sequence: u64,
     query: String,
+    force_refresh: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -31,6 +34,7 @@ struct ApplicationCatalog {
     entries: Vec<SearchResult>,
 }
 
+#[derive(Clone)]
 pub struct ApplicationWorker {
     latest: Arc<Mutex<Option<ApplicationRequest>>>,
     wake: mpsc::SyncSender<()>,
@@ -44,7 +48,8 @@ impl ApplicationWorker {
         thread::Builder::new()
             .name(String::from("flux-applications"))
             .spawn(move || {
-                let catalog = ApplicationCatalog::load();
+                let mut catalog = ApplicationCatalog::load();
+                let mut catalog_loaded_at = Instant::now();
                 while receiver.recv().is_ok() {
                     let Some(request) = latest_for_worker
                         .lock()
@@ -53,6 +58,15 @@ impl ApplicationWorker {
                     else {
                         continue;
                     };
+                    let now = Instant::now();
+                    if application_catalog_should_refresh(
+                        request.force_refresh,
+                        catalog_loaded_at,
+                        now,
+                    ) {
+                        catalog = ApplicationCatalog::load();
+                        catalog_loaded_at = Instant::now();
+                    }
                     let results = catalog.search(&request.query);
                     let status =
                         t!("applications.result_count", count = results.len()).into_owned();
@@ -69,8 +83,20 @@ impl ApplicationWorker {
     }
 
     pub fn request(&self, sequence: u64, query: String) {
+        self.request_with_refresh(sequence, query, false);
+    }
+
+    pub fn refresh(&self, sequence: u64, query: String) {
+        self.request_with_refresh(sequence, query, true);
+    }
+
+    fn request_with_refresh(&self, sequence: u64, query: String, force_refresh: bool) {
         if let Ok(mut latest) = self.latest.lock() {
-            *latest = Some(ApplicationRequest { sequence, query });
+            *latest = Some(ApplicationRequest {
+                sequence,
+                query,
+                force_refresh,
+            });
             let _ = self.wake.try_send(());
         }
     }
@@ -96,7 +122,7 @@ impl ApplicationCatalog {
     }
 
     fn search(&self, query: &str) -> Vec<SearchResult> {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let normalized = normalize(query);
         if normalized.is_empty() {
             return Vec::new();
@@ -120,6 +146,18 @@ impl ApplicationCatalog {
         );
         results
     }
+}
+
+fn application_catalog_refresh_due(loaded_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(loaded_at) >= APPLICATION_CATALOG_REFRESH_INTERVAL
+}
+
+fn application_catalog_should_refresh(
+    force_refresh: bool,
+    loaded_at: Instant,
+    now: Instant,
+) -> bool {
+    force_refresh || application_catalog_refresh_due(loaded_at, now)
 }
 
 fn normalize(value: &str) -> String {
@@ -310,6 +348,7 @@ fn is_bare_executable_target(value: &str) -> bool {
 }
 
 fn merge_catalog_candidates(results: Vec<SearchResult>) -> Vec<SearchResult> {
+    let results = suppress_shadowed_windows_apps_executables(results);
     let mut positions = HashMap::<String, usize>::new();
     let mut merged = Vec::with_capacity(results.len());
     for result in results {
@@ -330,11 +369,129 @@ fn merge_catalog_candidates(results: Vec<SearchResult>) -> Vec<SearchResult> {
 }
 
 fn source_rank(result: &SearchResult) -> u8 {
-    if result.subtitle.to_ascii_lowercase().contains("start menu") {
+    if packaged_app_user_model_id_from_target(result.target.as_deref().unwrap_or_default())
+        .is_some()
+    {
         0
-    } else {
+    } else if windows_apps_package_family_for_target(result.target.as_deref().unwrap_or_default())
+        .is_some()
+    {
+        3
+    } else if result.subtitle.to_ascii_lowercase().contains("start menu") {
         1
+    } else {
+        2
     }
+}
+
+pub(crate) fn suppress_shadowed_windows_apps_executables(
+    results: Vec<SearchResult>,
+) -> Vec<SearchResult> {
+    let apps_folder_identities = results
+        .iter()
+        .filter_map(|result| {
+            let target = result.target.as_deref()?;
+            let user_model_id = packaged_app_user_model_id_from_target(target)?;
+            let package_family = user_model_id.split_once('!')?.0.trim();
+            (!package_family.is_empty()).then(|| {
+                (
+                    normalize(package_family),
+                    normalize_application_title(&result.title),
+                )
+            })
+        })
+        .collect::<std::collections::HashSet<_>>();
+
+    if apps_folder_identities.is_empty() {
+        return results;
+    }
+
+    results
+        .into_iter()
+        .filter(|result| {
+            if result.kind != ResultKind::Application
+                || packaged_app_user_model_id_from_target(
+                    result.target.as_deref().unwrap_or_default(),
+                )
+                .is_some()
+            {
+                return true;
+            }
+            let Some(package_family) = windows_apps_package_family_for_target(
+                result.target.as_deref().unwrap_or_default(),
+            ) else {
+                return true;
+            };
+            !apps_folder_identities.contains(&(
+                normalize(&package_family),
+                normalize_application_title(&result.title),
+            ))
+        })
+        .collect()
+}
+
+fn normalize_application_title(title: &str) -> String {
+    let title = title.trim().to_ascii_lowercase();
+    title.strip_suffix(".exe").unwrap_or(&title).to_owned()
+}
+
+fn packaged_app_user_model_id_from_target(target: &str) -> Option<&str> {
+    const PREFIX: &str = "shell:AppsFolder\\";
+    let (prefix, user_model_id) = target.split_at_checked(PREFIX.len())?;
+    (prefix.eq_ignore_ascii_case(PREFIX) && !user_model_id.trim().is_empty())
+        .then_some(user_model_id)
+}
+
+pub(crate) fn windows_apps_package_family_for_target(target: &str) -> Option<String> {
+    let canonical_target = canonical_target_key_cached(target)?;
+    windows_apps_package_family_from_path(&canonical_target)
+}
+
+pub(crate) fn windows_apps_package_family_from_path(target: &str) -> Option<String> {
+    let path = target.trim().trim_matches('"').replace('/', "\\");
+    let path = path.split('|').next().unwrap_or_default();
+    let segments = path
+        .split(['\\', '/'])
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    let windows_apps_index = segments
+        .iter()
+        .position(|segment| segment.eq_ignore_ascii_case("WindowsApps"))?;
+    let package_full_name = *segments.get(windows_apps_index + 1)?;
+    let executable = segments.last()?;
+    if !Path::new(executable)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+    {
+        return None;
+    }
+
+    package_family_from_full_name(package_full_name)
+}
+
+fn package_family_from_full_name(package_full_name: &str) -> Option<String> {
+    let parts = package_full_name.split('_').collect::<Vec<_>>();
+    if parts.len() < 5 {
+        return None;
+    }
+    let publisher_id = parts.last()?.trim();
+    let architecture = parts.get(parts.len() - 3)?;
+    let version = parts.get(parts.len() - 4)?;
+    let package_name = parts[..parts.len() - 4].join("_");
+    if package_name.is_empty()
+        || publisher_id.is_empty()
+        || !matches!(
+            architecture.to_ascii_lowercase().as_str(),
+            "x86" | "x64" | "arm" | "arm64" | "neutral"
+        )
+        || version.split('.').any(|part| {
+            part.is_empty() || !part.chars().all(|character| character.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    Some(format!("{package_name}_{publisher_id}"))
 }
 
 fn is_chrome_proxy_target(value: &str) -> bool {
@@ -573,7 +730,7 @@ fn application_result(path: PathBuf, source: &str) -> Option<SearchResult> {
 fn packaged_application_result(title: &str, user_model_id: &str) -> Option<SearchResult> {
     let title = title.trim();
     let user_model_id = user_model_id.trim();
-    if title.is_empty() || !user_model_id.contains('!') {
+    if title.is_empty() || user_model_id.is_empty() {
         return None;
     }
     let target = format!("shell:AppsFolder\\{user_model_id}");
@@ -791,11 +948,15 @@ fn collect_app_paths(_candidates: &mut Vec<SearchResult>) {}
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::{
+        application_catalog_refresh_due, application_catalog_should_refresh,
         application_matches_query, canonical_application_id, canonical_application_key,
         canonical_target_key, canonical_target_key_cached, expand_percent_variables,
         extract_executable_target, is_executable_target, merge_catalog_candidates,
-        packaged_application_result, ApplicationCatalog,
+        packaged_application_result, suppress_shadowed_windows_apps_executables,
+        windows_apps_package_family_for_target, ApplicationCatalog,
     };
     use flux_core::{ResultKind, ResultSource, SearchResult};
 
@@ -831,9 +992,103 @@ mod tests {
     }
 
     #[test]
-    fn packaged_application_result_rejects_missing_aumid() {
+    fn packaged_application_result_rejects_empty_aumid() {
         assert!(packaged_application_result("TranslucentTB", "").is_none());
-        assert!(packaged_application_result("TranslucentTB", "TranslucentTB.exe").is_none());
+    }
+
+    #[test]
+    fn apps_folder_result_accepts_nonempty_aumid_without_exclamation_mark() {
+        let result = packaged_application_result("TranslucentTB", "legacy-app-id").unwrap();
+        assert_eq!(
+            result.target.as_deref(),
+            Some("shell:AppsFolder\\legacy-app-id")
+        );
+    }
+
+    #[test]
+    fn windowsapps_version_directory_maps_to_stable_package_family() {
+        assert_eq!(
+            windows_apps_package_family_for_target(
+                r"C:\Program Files\WindowsApps\28017CharlesMilette.TranslucentTB_2026.4.0.0_x64__v826wp6bftszj\TranslucentTB.exe"
+            )
+            .as_deref(),
+            Some("28017charlesmilette.translucenttb_v826wp6bftszj")
+        );
+    }
+
+    #[test]
+    fn apps_folder_result_hides_matching_bare_windowsapps_executable() {
+        let app = packaged_application_result(
+            "TranslucentTB",
+            "28017CharlesMilette.TranslucentTB_v826wp6bftszj!TranslucentTB",
+        )
+        .unwrap();
+        let executable = SearchResult {
+            id: String::from("file:windowsapps-translucenttb"),
+            title: String::from("TranslucentTB"),
+            subtitle: String::from("C:\\Program Files\\WindowsApps"),
+            kind: ResultKind::Application,
+            source: ResultSource::Everything,
+            target: Some(String::from(
+                r"C:\Program Files\WindowsApps\28017CharlesMilette.TranslucentTB_2026.4.0.0_x64__v826wp6bftszj\TranslucentTB.exe",
+            )),
+        };
+        let results = suppress_shadowed_windows_apps_executables(vec![executable, app]);
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0]
+            .target
+            .as_deref()
+            .is_some_and(|target| target.starts_with("shell:AppsFolder\\")));
+    }
+
+    #[test]
+    fn bare_windowsapps_executable_remains_when_no_aumid_entry_exists() {
+        let executable = SearchResult {
+            id: String::from("file:windowsapps-example"),
+            title: String::from("Example"),
+            subtitle: String::from("WindowsApps"),
+            kind: ResultKind::Application,
+            source: ResultSource::Everything,
+            target: Some(String::from(
+                r"C:\Program Files\WindowsApps\Example.App_1.2.3.4_x64__publisher\Example.exe",
+            )),
+        };
+        let results = suppress_shadowed_windows_apps_executables(vec![executable]);
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0]
+            .target
+            .as_deref()
+            .is_some_and(|target| target.ends_with("Example.exe")));
+    }
+
+    #[test]
+    fn application_catalog_refresh_is_due_after_one_minute() {
+        let loaded_at = Instant::now();
+        assert!(!application_catalog_refresh_due(
+            loaded_at,
+            loaded_at + Duration::from_secs(59)
+        ));
+        assert!(application_catalog_refresh_due(
+            loaded_at,
+            loaded_at + Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn manual_application_catalog_refresh_is_immediate() {
+        let loaded_at = Instant::now();
+        assert!(application_catalog_should_refresh(
+            true,
+            loaded_at,
+            loaded_at + Duration::from_secs(1)
+        ));
+        assert!(!application_catalog_should_refresh(
+            false,
+            loaded_at,
+            loaded_at + Duration::from_secs(1)
+        ));
     }
 
     #[cfg(windows)]

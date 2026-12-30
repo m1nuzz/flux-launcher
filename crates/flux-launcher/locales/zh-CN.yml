@@ -2,6 +2,7 @@
 tray:
   show: 显示启动器
   settings: 设置
+  refresh_applications: 刷新应用目录
   game_mode: 游戏模式
   exit: 退出
 search:
@@ -159,6 +160,7 @@ updater:
   downloading_received: "正在下载稳定版 %{version}：已接收 %{received}"
 applications:
   result_count: "%{count} 个应用程序结果"
+  refresh_started: 正在刷新应用目录...
 plugins:
   no_native_flow: 未安装原生 Flow 插件
   flow_not_respond: "%{count} 个原生 Flow 插件未响应"

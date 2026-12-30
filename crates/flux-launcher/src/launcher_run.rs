@@ -319,6 +319,10 @@ pub(crate) fn run_launcher(setup: LauncherSetup, single_instance_disabled: bool)
         window_position: window_position.clone(),
         launcher_width,
         launcher_height,
+        application_worker: provider_workers.applications.clone(),
+        query,
+        current_sequence,
+        status,
     });
 
     // ========== 9. 设置面板 ==========

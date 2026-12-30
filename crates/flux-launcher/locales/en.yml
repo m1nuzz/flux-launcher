@@ -2,6 +2,7 @@
 tray:
   show: Show launcher
   settings: Settings
+  refresh_applications: Refresh application catalog
   game_mode: Game Mode
   exit: Exit
 search:
@@ -159,6 +160,7 @@ updater:
   downloading_received: "Downloading stable %{version}: %{received} received"
 applications:
   result_count: "%{count} application result(s)"
+  refresh_started: Refreshing application catalog...
 plugins:
   no_native_flow: No native Flow plugins installed
   flow_not_respond: "%{count} native Flow plugin(s) did not respond"

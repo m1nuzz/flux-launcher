@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use flux_core::{ResultSource, SearchResult};
+
 #[cfg(windows)]
 use std::{
     fs::OpenOptions,
@@ -35,11 +37,72 @@ pub fn trace_launch_event(event: &str) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchTargetSource {
+    AppsFolderAumid,
+    StartMenuShortcut,
+    AppExecutionAlias,
+    WindowsAppsExecutable,
+    Other,
+}
+
+impl LaunchTargetSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AppsFolderAumid => "apps-folder-aumid",
+            Self::StartMenuShortcut => "start-menu-shortcut",
+            Self::AppExecutionAlias => "app-execution-alias",
+            Self::WindowsAppsExecutable => "windowsapps-executable",
+            Self::Other => "other",
+        }
+    }
+}
+
+fn launch_target_source(
+    target: &str,
+    result_source: Option<&ResultSource>,
+    subtitle: &str,
+) -> LaunchTargetSource {
+    if packaged_app_user_model_id(target).is_some() {
+        return LaunchTargetSource::AppsFolderAumid;
+    }
+
+    let normalized = target.to_ascii_lowercase().replace('/', "\\");
+    if normalized.contains("\\appdata\\local\\microsoft\\windowsapps\\") {
+        return LaunchTargetSource::AppExecutionAlias;
+    }
+
+    let is_start_menu_shortcut = result_source == Some(&ResultSource::ApplicationCatalog)
+        && subtitle.to_ascii_lowercase().contains("start menu")
+        && normalized.ends_with(".lnk");
+    if is_start_menu_shortcut {
+        return LaunchTargetSource::StartMenuShortcut;
+    }
+
+    if crate::applications::windows_apps_package_family_from_path(target).is_some() {
+        return LaunchTargetSource::WindowsAppsExecutable;
+    }
+    LaunchTargetSource::Other
+}
+
 #[cfg(windows)]
 pub fn open_path(path: &str) -> bool {
+    let source = launch_target_source(path, None, "");
+    open_path_with_source(path, source)
+}
+
+#[cfg(windows)]
+fn open_path_with_source(path: &str, source: LaunchTargetSource) -> bool {
+    trace_launch_event(&format!("launch-target-source:{}", source.as_str()));
     if let Some(user_model_id) = packaged_app_user_model_id(path) {
-        activate_packaged_app(user_model_id)
+        trace_launch_event("launch-attempt-branch:application-activation-manager");
+        let activation =
+            activate_packaged_app(user_model_id).map_err(|error| error.code().0 as u32);
+        complete_packaged_activation_with_fallback(user_model_id, activation, |fallback_target| {
+            shell_execute_result("open", fallback_target, None)
+        })
     } else {
+        trace_launch_event("launch-final-branch:shell-execute");
         shell_execute("open", path, None)
     }
 }
@@ -50,6 +113,19 @@ pub fn open_path(path: &str) -> bool {
 /// Flow Launcher: the shell can start resolving the target while windui
 /// applies the pending hide after the event callback returns.
 pub fn open_path_async(path: &str) {
+    let source = launch_target_source(path, None, "");
+    schedule_open_path(path, source);
+}
+
+pub fn open_result_async(result: &SearchResult) {
+    let Some(path) = result.target.as_deref() else {
+        return;
+    };
+    let source = launch_target_source(path, Some(&result.source), &result.subtitle);
+    schedule_open_path(path, source);
+}
+
+fn schedule_open_path(path: &str, source: LaunchTargetSource) {
     let path = path.to_owned();
     trace_launch_event("launch-dispatch");
     let _ = std::thread::Builder::new()
@@ -61,7 +137,10 @@ pub fn open_path_async(path: &str) {
                 trace_launch_event("directory-launch-dispatch");
                 let _ = open_directory(target);
             } else {
-                let _ = open_path(&path);
+                #[cfg(windows)]
+                let _ = open_path_with_source(&path, source);
+                #[cfg(not(windows))]
+                let _ = (source, open_path(&path));
             }
         });
 }
@@ -128,6 +207,11 @@ pub fn open_file_location(path: &str) -> bool {
 
 #[cfg(windows)]
 fn shell_execute(verb: &str, target: &str, arguments: Option<&str>) -> bool {
+    shell_execute_result(verb, target, arguments).is_ok()
+}
+
+#[cfg(windows)]
+fn shell_execute_result(verb: &str, target: &str, arguments: Option<&str>) -> Result<(), u32> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HWND, RPC_E_CHANGED_MODE};
     use windows::Win32::UI::Shell::{
@@ -145,7 +229,7 @@ fn shell_execute(verb: &str, target: &str, arguments: Option<&str>) -> bool {
                 "shell-com-init-failed:{:08X}",
                 error.code().0 as u32
             ));
-            return false;
+            return Err(error.code().0 as u32);
         }
     };
 
@@ -200,7 +284,7 @@ fn shell_execute(verb: &str, target: &str, arguments: Option<&str>) -> bool {
             "shell-execute-failed:{:08X}",
             error.code().0 as u32
         ));
-        return false;
+        return Err(error.code().0 as u32);
     }
     if !execute_info.hProcess.is_invalid() {
         trace_launch_event("process-created");
@@ -211,7 +295,7 @@ fn shell_execute(verb: &str, target: &str, arguments: Option<&str>) -> bool {
         trace_launch_event("shell-return");
     }
     drop(com_apartment);
-    true
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -252,13 +336,50 @@ pub fn open_path(_path: &str) -> bool {
 fn packaged_app_user_model_id(target: &str) -> Option<&str> {
     const PREFIX: &str = "shell:AppsFolder\\";
     let (prefix, user_model_id) = target.split_at_checked(PREFIX.len())?;
-    (prefix.eq_ignore_ascii_case(PREFIX) && user_model_id.contains('!'))
+    (prefix.eq_ignore_ascii_case(PREFIX) && !user_model_id.trim().is_empty())
         .then_some(user_model_id)
-        .filter(|user_model_id| !user_model_id.trim().is_empty())
+}
+
+fn complete_packaged_activation_with_fallback(
+    user_model_id: &str,
+    activation: Result<u32, u32>,
+    fallback: impl FnOnce(&str) -> Result<(), u32>,
+) -> bool {
+    match activation {
+        Ok(process_id) => {
+            trace_launch_event("launch-final-branch:application-activation-manager");
+            trace_launch_event("process-created");
+            trace_launch_event(&format!("packaged-app-activated:{process_id}"));
+            true
+        }
+        Err(activation_hresult) => {
+            trace_launch_event(&format!(
+                "packaged-app-activation-failed:{activation_hresult:08X}"
+            ));
+            let fallback_target = format!("shell:AppsFolder\\{user_model_id}");
+            trace_launch_event("packaged-app-fallback-start:shell-execute-apps-folder");
+            match fallback(&fallback_target) {
+                Ok(()) => {
+                    trace_launch_event("launch-final-branch:shell-execute-apps-folder-fallback");
+                    trace_launch_event("packaged-app-fallback-result:success");
+                    true
+                }
+                Err(fallback_hresult) => {
+                    trace_launch_event(&format!(
+                        "packaged-app-fallback-failed:{fallback_hresult:08X}"
+                    ));
+                    trace_launch_event(
+                        "launch-final-branch:shell-execute-apps-folder-fallback-failed",
+                    );
+                    false
+                }
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
-fn activate_packaged_app(user_model_id: &str) -> bool {
+fn activate_packaged_app(user_model_id: &str) -> windows::core::Result<u32> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
@@ -271,13 +392,7 @@ fn activate_packaged_app(user_model_id: &str) -> bool {
         Err(error) if error.code() == RPC_E_CHANGED_MODE => ShellComApartment {
             uninitialize_on_drop: false,
         },
-        Err(error) => {
-            trace_launch_event(&format!(
-                "packaged-app-com-init-failed:{:08X}",
-                error.code().0 as u32
-            ));
-            return false;
-        }
+        Err(error) => return Err(error),
     };
     let user_model_id = user_model_id
         .encode_utf16()
@@ -292,27 +407,8 @@ fn activate_packaged_app(user_model_id: &str) -> bool {
         },
         Err(error) => Err(error),
     };
-    let result = match activation {
-        Ok(process_id) => {
-            trace_launch_event("process-created");
-            trace_launch_event(&format!("packaged-app-activated:{process_id}"));
-            true
-        }
-        Err(error) => {
-            trace_launch_event(&format!(
-                "packaged-app-activation-failed:{:08X}",
-                error.code().0 as u32
-            ));
-            false
-        }
-    };
     drop(com_apartment);
-    result
-}
-
-#[cfg(not(windows))]
-fn activate_packaged_app(_user_model_id: &str) -> bool {
-    false
+    activation
 }
 
 fn clean_shell_target(path: &str) -> PathBuf {
@@ -403,9 +499,11 @@ fn sanitize_profile_detail(detail: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        clean_shell_target, packaged_app_user_model_id, sanitize_profile_detail,
-        write_query_profile_line,
+        clean_shell_target, complete_packaged_activation_with_fallback, launch_target_source,
+        packaged_app_user_model_id, sanitize_profile_detail, write_query_profile_line,
+        LaunchTargetSource,
     };
+    use flux_core::ResultSource;
 
     #[cfg(windows)]
     #[test]
@@ -434,8 +532,66 @@ mod tests {
         assert_eq!(packaged_app_user_model_id("C:\\Apps\\example.exe"), None);
         assert_eq!(
             packaged_app_user_model_id(r"shell:AppsFolder\not-an-aumid"),
-            None
+            Some("not-an-aumid")
         );
+    }
+
+    #[test]
+    fn launch_target_source_distinguishes_packaged_and_shell_inputs() {
+        assert_eq!(
+            launch_target_source(r"shell:AppsFolder\package!app", None, ""),
+            LaunchTargetSource::AppsFolderAumid
+        );
+        assert_eq!(
+            launch_target_source(
+                r"C:\Users\user\Start Menu\Programs\Notepads.lnk",
+                Some(&ResultSource::ApplicationCatalog),
+                "Application • Start Menu",
+            ),
+            LaunchTargetSource::StartMenuShortcut
+        );
+        assert_eq!(
+            launch_target_source(
+                r"C:\Users\user\AppData\Local\Microsoft\WindowsApps\notepads.exe",
+                Some(&ResultSource::Everything),
+                "",
+            ),
+            LaunchTargetSource::AppExecutionAlias
+        );
+        assert_eq!(
+            launch_target_source(
+                r"C:\Program Files\WindowsApps\Example.App_1.2.3.4_x64__publisher\Example.exe",
+                Some(&ResultSource::Everything),
+                "",
+            ),
+            LaunchTargetSource::WindowsAppsExecutable
+        );
+    }
+
+    #[test]
+    fn packaged_activation_tries_shell_fallback_exactly_once_after_failure() {
+        let fallback_calls = std::cell::Cell::new(0);
+        let result =
+            complete_packaged_activation_with_fallback("package!app", Err(0x8007_0002), |target| {
+                fallback_calls.set(fallback_calls.get() + 1);
+                assert_eq!(target, r"shell:AppsFolder\package!app");
+                Ok(())
+            });
+
+        assert!(result);
+        assert_eq!(fallback_calls.get(), 1);
+    }
+
+    #[test]
+    fn packaged_activation_success_does_not_try_shell_fallback() {
+        let fallback_called = std::cell::Cell::new(false);
+        let result = complete_packaged_activation_with_fallback("package!app", Ok(72), |_| {
+            fallback_called.set(true);
+            Ok(())
+        });
+
+        assert!(result);
+        assert!(!fallback_called.get());
     }
 
     #[test]

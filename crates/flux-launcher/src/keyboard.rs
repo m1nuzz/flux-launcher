@@ -320,8 +320,8 @@ pub(crate) fn handle_enter_key(context: &EnterKeyContext) -> bool {
         } else if result.id == "open-recycle-bin" {
             launch::open_recycle_bin_async();
             context.window_op.hide_window();
-        } else if let Some(target) = result.target.as_deref() {
-            launch::open_path_async(target);
+        } else if result.target.is_some() {
+            launch::open_result_async(&result);
             context.window_op.hide_window();
         } else if let Some(action) = context.plugin_actions.borrow().get(&result.id).cloned() {
             if !context

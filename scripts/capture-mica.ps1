@@ -24,6 +24,7 @@
     [string]$PackagedAppQuery = "",
     [string]$PackagedAppUserModelId = "",
     [string]$PackagedAppProcessName = "",
+    [string]$PackagedAppBareExecutablePath = "",
     [switch]$ObsidianIconSmoke,
     [switch]$QueryClearOnReopenSmoke,
     [switch]$QueryResponsivenessSmoke,
@@ -483,7 +484,7 @@ function Invoke-FluxTrayMenuItemClick([int]$X, [int]$Y) {
 
 function Invoke-FluxTraySettingsClick {
     # 真实托盘菜单选择 Settings（菜单顺序：Show launcher / Settings / 分隔 /
-    # Game Mode / 分隔 / Exit，第二行即 Settings），随后测量设置面板几何。
+    # Refresh application catalog / 分隔 / Game Mode / 分隔 / Exit，第二行即 Settings），随后测量设置面板几何。
     # 返回对象同时给出「首个可见帧」与「最终帧」尺寸：首个可见帧用于断言面板
     # 不得先以紧凑搜索条闪现，最终帧用于既有的「打开后达到完整尺寸」断言。
     param(
@@ -496,7 +497,7 @@ function Invoke-FluxTraySettingsClick {
     )
     $menu = Open-FluxTrayMenu -LauncherHandle $LauncherHandle -MenuX $MenuX -MenuY $MenuY -Context $Context
     $settingsX = $menu.Left + [int]($menu.Width / 2)
-    $settingsY = $menu.Top + [int]($menu.Height * 0.38)
+    $settingsY = $menu.Top + [int]($menu.Height * 0.30)
     Write-Host "$Context Settings click=($settingsX,$settingsY)"
     Invoke-FluxTrayMenuItemClick -X $settingsX -Y $settingsY
     $geometryDeadline = (Get-Date).AddSeconds(3)
@@ -686,6 +687,16 @@ foreach ($fixtureName in $wabFixtureNames) {
         "Flux WAB smoke application fixture"
     }
     $shortcut.Save()
+}
+if ($PackagedAppLaunchSmoke -and ![string]::IsNullOrWhiteSpace($PackagedAppBareExecutablePath)) {
+    $packagedAppShortcutName = $PackagedAppQuery.Replace("\", "_").Replace("/", "_")
+    $packagedAppBareShortcut = $shortcutShell.CreateShortcut(
+        (Join-Path $wabFixtureRoot "$packagedAppShortcutName.lnk")
+    )
+    $packagedAppBareShortcut.TargetPath = $PackagedAppBareExecutablePath
+    $packagedAppBareShortcut.WorkingDirectory = Split-Path -Parent $PackagedAppBareExecutablePath
+    $packagedAppBareShortcut.Description = "Packaged app raw WindowsApps executable dedupe smoke fixture"
+    $packagedAppBareShortcut.Save()
 }
 $launchProbeShortcut = $shortcutShell.CreateShortcut((Join-Path $wabFixtureRoot "Zq7LaunchProbe.lnk"))
 $launchProbeShortcut.TargetPath = Join-Path $env:WINDIR "System32\cmd.exe"
@@ -2265,6 +2276,8 @@ try {
     $packagedAppTarget = ""
     $packagedAppProcessIdsBefore = @()
     $packagedAppProcessIdsAfter = @()
+    $packagedAppAumidBranchProbe = !$PackagedAppLaunchSmoke
+    $packagedAppBareShortcutResultCount = 0
     $packagedAppLaunchProbe = !$PackagedAppLaunchSmoke
     if ($PackagedAppLaunchSmoke) {
         $installedStartApp = @(
@@ -2292,6 +2305,22 @@ try {
         $expectedPackagedAppTarget = "shell:AppsFolder\$PackagedAppUserModelId"
         if (!$packagedAppTarget -or $packagedAppTarget -ine $expectedPackagedAppTarget) {
             throw "Packaged app was not returned by Flux's AppsFolder catalog with an AUMID launch target. query=$PackagedAppQuery, aumid=$PackagedAppUserModelId, target=$packagedAppTarget, expected=$expectedPackagedAppTarget, probe=$compactAppProbePath"
+        }
+        if (![string]::IsNullOrWhiteSpace($PackagedAppBareExecutablePath)) {
+            $exactTitlePattern = "`ttitle=$([regex]::Escape($installedStartApp.Name))`t"
+            $matchingAppRows = @(
+                Get-Content $compactAppProbePath | Where-Object {
+                    $_ -match $packagedAppProbePattern -and $_ -match $exactTitlePattern
+                }
+            )
+            $packagedAppBareShortcutResultCount = $matchingAppRows.Count
+            if ($matchingAppRows.Count -ne 1 -or
+                $matchingAppRows[0] -notmatch "`ttarget=$([regex]::Escape($expectedPackagedAppTarget))$") {
+                $matchingTargets = @($matchingAppRows | ForEach-Object {
+                    if ($_ -match "`ttarget=(?<target>.+)$") { $Matches["target"] }
+                })
+                throw "Packaged app catalog did not collapse the same-title raw WindowsApps shortcut to one AUMID result. query=$PackagedAppQuery, matching_titles=$($matchingAppRows.Count), targets=$($matchingTargets -join ', '), expected=$expectedPackagedAppTarget, bare_exe=$PackagedAppBareExecutablePath"
+            }
         }
         $packagedAppProcessIdsBefore = @(
             Get-Process -Name $PackagedAppProcessName -ErrorAction SilentlyContinue |
@@ -2351,6 +2380,17 @@ try {
         if (!$packagedAppLaunchProbe) {
             $tracePreview = ($enterTraceLines -join ' | ')
             throw "Packaged app did not start after Flux Enter. aumid=$PackagedAppUserModelId, process_name=$PackagedAppProcessName, trace=$tracePreview"
+        }
+        $sawAppsFolderSource = @($enterTraceLines | Where-Object { $_ -match "`tlaunch-target-source:apps-folder-aumid$" }).Count -gt 0
+        $sawAumidActivationAttempt = @($enterTraceLines | Where-Object { $_ -match "`tlaunch-attempt-branch:application-activation-manager$" }).Count -gt 0
+        $sawAumidActivationSuccess = @($enterTraceLines | Where-Object { $_ -match "`tlaunch-final-branch:application-activation-manager$" }).Count -gt 0
+        $sawAumidProcessId = @($enterTraceLines | Where-Object { $_ -match "`tpackaged-app-activated:\d+$" }).Count -gt 0
+        $packagedAppAumidBranchProbe =
+            $sawAppsFolderSource -and $sawAumidActivationAttempt -and
+            $sawAumidActivationSuccess -and $sawAumidProcessId
+        if (!$packagedAppAumidBranchProbe) {
+            $tracePreview = ($enterTraceLines -join ' | ')
+            throw "Packaged app launch did not complete the AUMID activation branch. aumid=$PackagedAppUserModelId source=$sawAppsFolderSource attempted=$sawAumidActivationAttempt activated=$sawAumidActivationSuccess pid=$sawAumidProcessId trace=$tracePreview"
         }
     }
     $launchDispatchLine = $enterTraceLines | Where-Object { $_ -match "`tlaunch-dispatch$" } | Select-Object -First 1
@@ -3397,9 +3437,12 @@ try {
         EnterProcessCreatedTimestamp = $processCreatedTimestamp
         EnterHideQuery = $enterHideQuery
         PackagedAppLaunchProbe = $packagedAppLaunchProbe
+        PackagedAppAumidBranchProbe = $packagedAppAumidBranchProbe
         PackagedAppUserModelId = $PackagedAppUserModelId
         PackagedAppTarget = $packagedAppTarget
         PackagedAppProcessIdsAfter = @($packagedAppProcessIdsAfter)
+        PackagedAppBareExecutablePath = $PackagedAppBareExecutablePath
+        PackagedAppBareShortcutResultCount = $packagedAppBareShortcutResultCount
         LaunchProcessCreationProbe = $SkipLaunchProcessSmoke -or $launchProcessCreationProbe
         LaunchProbeQuery = $launchProbeQuery
         LaunchProbeDispatchObserved = $launchProbeDispatchObserved

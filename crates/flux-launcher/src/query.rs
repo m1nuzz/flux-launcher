@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 
 use crate::applications::{
     canonical_application_id, canonical_application_key, resolve_bare_executable_path,
+    suppress_shadowed_windows_apps_executables,
 };
 use crate::plugins::PluginAction;
 use flux_core::{
@@ -184,6 +185,7 @@ pub(crate) fn commit_provider_results(
 }
 
 pub(crate) fn merge_application_duplicates(results: Vec<SearchResult>) -> Vec<SearchResult> {
+    let results = suppress_shadowed_windows_apps_executables(results);
     let mut positions = HashMap::<String, usize>::new();
     let mut merged = Vec::with_capacity(results.len());
 
