@@ -228,3 +228,4 @@ if ($failedCount -gt 0 -or $bareExecutableCases.Count -eq 0) {
     throw "Packaged app regression matrix incomplete: unavailable=$unavailableCount, failed=$failedCount, bare-executable-shortcut-cases=$($bareExecutableCases.Count); see $summaryPath."
 }
 Write-Host "Packaged app regression probes passed for available apps: apps=$($readyCases.Count), unavailable=$unavailableCount, bare-executable-shortcut-cases=$($bareExecutableCases.Count). See $summaryPath for per-app status."
+$global:LASTEXITCODE = 0
