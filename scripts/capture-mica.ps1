@@ -1596,15 +1596,21 @@ try {
         } | ForEach-Object {
             if ($_ -match "`ticon_target=([^`t]*)") { $Matches[1] }
         } | Where-Object { $_ -and $_.Length -gt 0 } | Sort-Object -Unique)
-        $loadedPowerShellTargets = @(Get-Content $iconProbePath -ErrorAction SilentlyContinue | ForEach-Object {
-            if ($_ -match "(?i)^target=(.*)`tloaded=True$") { $Matches[1] }
-        } | Where-Object { $_ -and $_.Length -gt 0 } | Sort-Object -Unique)
-        $loadedEagerPowerShellIconTargets = @($eagerPowerShellIconTargets | Where-Object {
-            $loadedPowerShellTargets -contains $_
-        })
-        $unloadedEagerPowerShellIconTargets = @($eagerPowerShellIconTargets | Where-Object {
-            $loadedPowerShellTargets -notcontains $_
-        })
+        $iconLoadDeadline = (Get-Date).AddSeconds(5)
+        do {
+            $loadedPowerShellTargets = @(Get-Content $iconProbePath -ErrorAction SilentlyContinue | ForEach-Object {
+                if ($_ -match "(?i)^target=(.*)`tloaded=True$") { $Matches[1] }
+            } | Where-Object { $_ -and $_.Length -gt 0 } | Sort-Object -Unique)
+            $loadedEagerPowerShellIconTargets = @($eagerPowerShellIconTargets | Where-Object {
+                $loadedPowerShellTargets -contains $_
+            })
+            $unloadedEagerPowerShellIconTargets = @($eagerPowerShellIconTargets | Where-Object {
+                $loadedPowerShellTargets -notcontains $_
+            })
+            if ($unloadedEagerPowerShellIconTargets.Count -gt 0) {
+                Start-Sleep -Milliseconds 100
+            }
+        } while ($unloadedEagerPowerShellIconTargets.Count -gt 0 -and (Get-Date) -lt $iconLoadDeadline)
         $powerShellIconProbe =
             $eagerPowerShellIconTargets.Count -gt 0 -and
             $unloadedEagerPowerShellIconTargets.Count -eq 0 -and
