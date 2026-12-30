@@ -136,6 +136,22 @@ public static class FluxWallpaper {
         int length = GetClassName(hwnd, buffer, buffer.Length);
         return length > 0 ? new string(buffer, 0, length) : "<unknown>";
     }
+    public static IntPtr FindVisiblePopupMenuByProcessId(uint targetProcessId) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hWnd, lParam) => {
+            uint processId;
+            GetWindowThreadProcessId(hWnd, out processId);
+            if (processId != targetProcessId || !IsWindowVisible(hWnd)) return true;
+            char[] buffer = new char[256];
+            int length = GetClassName(hWnd, buffer, buffer.Length);
+            if (length > 0 && new string(buffer, 0, length) == "#32768") {
+                found = hWnd;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
     public static uint WindowProcessIdAtPoint(int x, int y) {
         IntPtr hwnd = WindowFromPoint(new POINT { X = x, Y = y });
         if (hwnd == IntPtr.Zero) return 0;
@@ -441,23 +457,21 @@ function Open-FluxTrayMenu {
     if (![FluxWallpaper]::PostMessage($LauncherHandle, $wmTrayIcon, [UIntPtr]::Zero, [IntPtr]$wmRButtonUp)) {
         throw "$Context could not post the real tray-menu callback."
     }
+    $launcherProcessId = [uint32]0
+    [FluxWallpaper]::GetWindowThreadProcessId($LauncherHandle, [ref]$launcherProcessId) | Out-Null
     $menuDeadline = (Get-Date).AddSeconds(2)
-    $menuReady = $false
+    $menuHandle = [IntPtr]::Zero
     while ((Get-Date) -lt $menuDeadline) {
-        if ([FluxWallpaper]::WindowClassAtPoint($MenuX, $MenuY) -eq "#32768") {
-            $menuReady = $true
+        $menuHandle = [FluxWallpaper]::FindVisiblePopupMenuByProcessId($launcherProcessId)
+        if ($menuHandle -ne [IntPtr]::Zero) {
             break
         }
         Start-Sleep -Milliseconds 50
     }
-    if (!$menuReady) {
-        throw "$Context could not observe the native popup menu."
-    }
-    # 用真实弹窗 HWND 与实测矩形定位，而不是假设键盘焦点一定落在菜单上。
-    $menuHandle = [FluxWallpaper]::WindowHandleAtPoint($MenuX, $MenuY)
     if ($menuHandle -eq [IntPtr]::Zero) {
-        throw "$Context could not resolve the popup menu HWND."
+        throw "$Context could not observe the native popup menu for process $launcherProcessId."
     }
+    # 从启动器进程枚举弹窗 HWND；菜单展开方向可能使光标锚点不在菜单矩形内。
     $menuRect = New-Object FluxWallpaper+RECT
     if (![FluxWallpaper]::GetWindowRect($menuHandle, [ref]$menuRect)) {
         throw "$Context could not read the popup menu rectangle."
@@ -1243,19 +1257,20 @@ try {
             if (![FluxWallpaper]::PostMessage($launcherHandle, $wmTrayIcon, [UIntPtr]::Zero, [IntPtr]$wmRButtonUp)) {
                 throw "Tray Settings deactivation smoke could not reopen the tray menu for cleanup."
             }
+            $launcherProcessId = [uint32]0
+            [FluxWallpaper]::GetWindowThreadProcessId($launcherHandle, [ref]$launcherProcessId) | Out-Null
             $cleanupMenuDeadline = (Get-Date).AddSeconds(2)
-            $cleanupMenuReady = $false
+            $cleanupMenuHandle = [IntPtr]::Zero
             while ((Get-Date) -lt $cleanupMenuDeadline) {
-                if ([FluxWallpaper]::WindowClassAtPoint($trayMenuX, $trayMenuY) -eq "#32768") {
-                    $cleanupMenuReady = $true
+                $cleanupMenuHandle = [FluxWallpaper]::FindVisiblePopupMenuByProcessId($launcherProcessId)
+                if ($cleanupMenuHandle -ne [IntPtr]::Zero) {
                     break
                 }
                 Start-Sleep -Milliseconds 50
             }
-            if (!$cleanupMenuReady) {
-                throw "Tray Settings deactivation smoke could not observe the cleanup popup menu."
+            if ($cleanupMenuHandle -eq [IntPtr]::Zero) {
+                throw "Tray Settings deactivation smoke could not observe the cleanup popup menu for process $launcherProcessId."
             }
-            $cleanupMenuHandle = [FluxWallpaper]::WindowHandleAtPoint($trayMenuX, $trayMenuY)
             $cleanupMenuRect = New-Object FluxWallpaper+RECT
             if ($cleanupMenuHandle -eq [IntPtr]::Zero -or
                 ![FluxWallpaper]::GetWindowRect($cleanupMenuHandle, [ref]$cleanupMenuRect)) {
