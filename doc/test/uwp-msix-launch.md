@@ -25,4 +25,4 @@ gh workflow run windows-visual-smoke.yml --ref <已推送分支> -f translucent_
 
 ## 远程验证结果
 
-2026-12-30，Windows 视觉 smoke workflow run [52656906328](https://github.com/lvxingqi/flux-launcher-cn/actions/runs/52656906328) 在 `fix/uwp-shell-launch` 上通过，验证提交为 `99353f163ae80dbc1a26867517a473f9d3dbb22e`。runner 安装 `CharlesMilette.TranslucentTB`，注册 AUMID `28017CharlesMilette.TranslucentTB_v826wp6bftszj!TranslucentTB`；Flux 搜索命中临时 `.lnk` 后发送 Enter，检测到新建 TranslucentTB 进程。`mica-smoke` artifact 已上传。该提交的 CI run [52656934966](https://github.com/lvxingqi/flux-launcher-cn/actions/runs/52656934966) 也通过。
+2026-12-30，Windows 视觉 smoke workflow run [52663076926](https://github.com/lvxingqi/flux-launcher-cn/actions/runs/52663076926) 在包含当前 `main` 的验证提交 `2b72e7ac9ef51c06d85a26e022d77c1f31994841` 上通过。runner 安装 `CharlesMilette.TranslucentTB`，注册 AUMID `28017CharlesMilette.TranslucentTB_v826wp6bftszj!TranslucentTB`；Flux 搜索命中临时 `.lnk` 后发送 Enter，检测到新建 TranslucentTB 进程，启动器随后恢复。`mica-smoke` artifact 已上传。对应 CI run [52663075242](https://github.com/lvxingqi/flux-launcher-cn/actions/runs/52663075242) 也通过。
