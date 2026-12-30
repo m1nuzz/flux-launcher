@@ -284,7 +284,7 @@ pub(crate) fn system_command_confirmation_dialog(
     });
 
     let panel = Element::col()
-        .width(448)
+        .width(360)
         .bg(Color::rgba(29, 32, 40, 255))
         .border(Color::rgba(255, 255, 255, 54), 1)
         .corner(16.0)
@@ -328,7 +328,7 @@ fn confirmation_choice(
     on_click: impl FnMut(&mut EventCtx) + 'static,
 ) -> Element {
     Element::row()
-        .width(190)
+        .width(140)
         .height(44)
         .cross(Align::Center)
         .spacing(9)
