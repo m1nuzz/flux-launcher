@@ -2323,11 +2323,48 @@ try {
         }
         if (![string]::IsNullOrWhiteSpace($PackagedAppBareExecutablePath)) {
             $exactTitlePattern = "`ttitle=$([regex]::Escape($installedStartApp.Name))`t"
-            $matchingAppRows = @(
-                Get-Content $compactAppProbePath | Where-Object {
-                    $_ -match $packagedAppProbePattern -and $_ -match $exactTitlePattern
+            $snapshotPattern = "^snapshot`tquery=$escapedQuery`tcount=(?<count>\d+)$"
+            $matchingAppRows = @()
+            $completeQuerySnapshot = $false
+            $probeSnapshotDeadline = (Get-Date).AddSeconds(10)
+            do {
+                $probeLines = @(Get-Content $compactAppProbePath)
+                $latestQuerySnapshot = -1
+                for ($lineIndex = 0; $lineIndex -lt $probeLines.Count; $lineIndex++) {
+                    if ($probeLines[$lineIndex] -match $snapshotPattern) {
+                        $latestQuerySnapshot = $lineIndex
+                    }
                 }
-            )
+
+                if ($latestQuerySnapshot -ge 0) {
+                    $snapshotMatch = [regex]::Match($probeLines[$latestQuerySnapshot], $snapshotPattern)
+                    $expectedSnapshotRowCount = [int]$snapshotMatch.Groups["count"].Value
+                    $snapshotRows = [System.Collections.Generic.List[string]]::new()
+                    for ($lineIndex = $latestQuerySnapshot + 1; $lineIndex -lt $probeLines.Count; $lineIndex++) {
+                        if ($probeLines[$lineIndex] -match "^snapshot`t") {
+                            break
+                        }
+                        if ($probeLines[$lineIndex] -match "^query=") {
+                            $snapshotRows.Add($probeLines[$lineIndex])
+                        }
+                    }
+
+                    if ($snapshotRows.Count -ge $expectedSnapshotRowCount) {
+                        $matchingAppRows = @($snapshotRows | Where-Object {
+                            $_ -match $packagedAppProbePattern -and $_ -match $exactTitlePattern
+                        })
+                        $completeQuerySnapshot = $true
+                    }
+                }
+
+                if (!$completeQuerySnapshot) {
+                    Start-Sleep -Milliseconds 100
+                }
+            } while (!$completeQuerySnapshot -and (Get-Date) -lt $probeSnapshotDeadline)
+
+            if (!$completeQuerySnapshot) {
+                throw "Packaged app probe did not record a result snapshot for query=$PackagedAppQuery. probe=$compactAppProbePath"
+            }
             $packagedAppBareShortcutResultCount = $matchingAppRows.Count
             if ($matchingAppRows.Count -ne 1 -or
                 $matchingAppRows[0] -notmatch "`ttarget=$([regex]::Escape($expectedPackagedAppTarget))$") {

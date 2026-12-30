@@ -171,6 +171,8 @@ fn trace_application_probe(query: &str, results: &[SearchResult]) {
     let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
         return;
     };
+    let query = query.replace(['\t', '\r', '\n'], " ");
+    let _ = writeln!(file, "snapshot\tquery={query}\tcount={}", results.len());
     for result in results {
         let id = result.id.replace(['\t', '\r', '\n'], " ");
         let title = result.title.replace(['\t', '\r', '\n'], " ");
