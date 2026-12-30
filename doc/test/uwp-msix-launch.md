@@ -9,6 +9,8 @@ Windows 视觉 smoke workflow 提供 `translucent_tb_launch_smoke` 输入。启�
 
 同一脚本 smoke 可用于其他已安装的 MSIX 应用：传入 `PackagedAppQuery`、`PackagedAppUserModelId` 和 `PackagedAppProcessName`。应用必须注册到当前用户的 Start Apps，目标进程应在测试前退出。测试断言搜索结果目标精确匹配 AUMID 激活目标，然后从 Flux 按 Enter 并确认出现新进程。
 
+本地 Windows 机器未安装 TranslucentTB，因此用已安装且初始未运行的 Calculator MSIX 验证通用流程。`Microsoft.WindowsCalculator_8wekyb3d8bbwe!App` 从 Flux 生产 AppsFolder catalog 返回，结果目标为 `shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`；Enter 后观测到新 `CalculatorApp` 进程，启动器隐藏和恢复断言通过。
+
 本机 Calculator 验证示例：
 
 ```text
@@ -25,4 +27,6 @@ gh workflow run windows-visual-smoke.yml --ref <已推送分支> -f translucent_
 
 ## 远程验证结果
 
-2026-12-30，Windows 视觉 smoke workflow run [52663076926](https://github.com/lvxingqi/flux-launcher-cn/actions/runs/52663076926) 只验证了合成 `.lnk` 中转到 `explorer.exe shell:AppsFolder\<AUMID>` 的启动路径。后续本机手测发现产品目录仍未把 AppsFolder 项作为搜索结果，原 smoke 不能代表真实搜索目录路径。该记录只作为历史证据；修复 AppsFolder 发现后需重新运行 smoke。
+早期 run [52663076926](https://github.com/lvxingqi/flux-launcher-cn/actions/runs/52663076926) 只验证了合成 `.lnk` 中转到 `explorer.exe shell:AppsFolder\<AUMID>` 的启动路径，不能代表真实应用目录。
+
+2026-12-30，Windows 视觉 smoke run [52669448906](https://github.com/lvxingqi/flux-launcher-cn/actions/runs/52669448906) 在提交 `d0cb921ea089c51b327fcd90992ae3b169498f22` 上通过。runner 安装 TranslucentTB 并注册 AUMID `28017CharlesMilette.TranslucentTB_v826wp6bftszj!TranslucentTB`；Flux AppsFolder 目录返回目标 `shell:AppsFolder\<AUMID>`，按 Enter 后检测到新进程 PID `8296`，launcher 随后恢复。`mica-smoke` artifact 已上传。CI run [52669438791](https://github.com/lvxingqi/flux-launcher-cn/actions/runs/52669438791) 也通过。
