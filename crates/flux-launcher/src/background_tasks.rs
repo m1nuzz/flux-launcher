@@ -176,35 +176,38 @@ pub(crate) fn spawn_application_pipeline(
                     providers.built_in.len() + providers.applications.len()
                 ),
             );
-            let priorities = priorities_for_applications
-                .get()
-                .iter()
-                .map(|entry| entry.id.clone())
-                .collect::<Vec<_>>();
-            commit_provider_results(
-                &mut providers,
-                &query_for_applications.get(),
-                &priorities,
-                selected_id_for_applications,
-                selected_index_for_applications,
-                selection_touched_for_applications,
-                results_for_applications,
-                history_mode_for_applications,
-                Publish::DeferWhileTyping,
-            );
-            // Ghost completion has a single writer per query generation (this
-            // pipeline). Refreshing it in every pipeline would flip the hint
-            // as each provider's commit reshuffles the merged top.
-            let ghost_selected = selected_id_for_applications.get();
-            super::refresh_inline_completion(
-                inline_completion_for_applications,
-                &query_for_applications.get(),
-                &providers.applications,
-                &ghost_selected,
-            );
-        } else {
-            providers.pending_publish = true;
         }
+        // Even while the indexer still owes this query, the applications half
+        // can reach the screen when it puts a new application on top: the
+        // unseen-head escape inside `commit_provider_results` publishes it at
+        // once, and anything else stays queued in the provider vectors until
+        // the core is ready.
+        let priorities = priorities_for_applications
+            .get()
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>();
+        commit_provider_results(
+            &mut providers,
+            &query_for_applications.get(),
+            &priorities,
+            selected_id_for_applications,
+            selected_index_for_applications,
+            selection_touched_for_applications,
+            results_for_applications,
+            history_mode_for_applications,
+            Publish::DeferWhileTyping,
+        );
+        // Ghost completion has a single writer per query generation (this
+        // pipeline). Refreshing it in every pipeline would flip the hint
+        // as each provider's commit reshuffles the merged top.
+        let ghost_selected = selected_id_for_applications.get();
+        super::refresh_inline_completion(
+            inline_completion_for_applications,
+            &query_for_applications.get(),
+            &providers.applications,
+            &ghost_selected,
+        );
         status_for_applications.set(response.status);
     });
     ApplicationWorker::spawn(application_sender, preferred_ids, settings)

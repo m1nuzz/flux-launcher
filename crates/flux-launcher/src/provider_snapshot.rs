@@ -448,10 +448,10 @@ pub(crate) enum Publish {
     Now,
 }
 
-/// The head of a snapshot when it is something the screen does not show yet and the
-/// user asked for by name: an installed application, or the place a typed path names.
-/// Anything else - a reshuffle, or file results arriving later - is not new
-/// information to the user and stays under the typing holds.
+/// The head of a snapshot when it is something the screen does not show on top
+/// yet and the user asked for it by name: an installed application, or the place
+/// a typed path names. Anything else - a reshuffle, or file results arriving
+/// later - is not new information to the user and stays under the typing holds.
 fn unseen_head<'a>(
     merged: &'a [SearchResult],
     shown: &[SearchResult],
@@ -471,6 +471,15 @@ fn unseen_head<'a>(
     // of the burst, and Enter in that window would launch it.
     if head.source == ResultSource::ApplicationCatalog && super::builtin_calc::owns_query(query) {
         return None;
+    }
+    if head.source == ResultSource::ApplicationCatalog {
+        // An installed application the user named: when it is not already the
+        // row on top of the screen, show it at once. Waiting for the indexer
+        // here is what kept `Oracle` on top while a fast `or` -> `ca` was
+        // answered with `Orca`, even though the application provider already
+        // knew `Orca` was the head two milliseconds after the keystroke.
+        return (shown.first().map(|row| row.id.as_str()) != Some(head.id.as_str()))
+            .then_some(head.id.as_str());
     }
     (!shown.iter().any(|row| row.id == head.id)).then_some(head.id.as_str())
 }
@@ -560,6 +569,18 @@ pub(crate) fn commit_provider_results(
         super::paint_trace::note(
             "list-owed-calculator",
             &format!("query={query} rows={} shown={}", merged.len(), shown.len()),
+        );
+        return;
+    } else if defer && !providers.core_ready() {
+        // The applications half answered, but a provider this query still owes
+        // (the indexer, or a path probe) has not: the snapshot has nothing new
+        // on top, and publishing it alone would rebuild the rows twice for one
+        // keystroke. The owed answer publishes it; the quiet tick is the
+        // backstop, and the unseen-head escape above already ran.
+        providers.pending_publish = true;
+        super::paint_trace::note(
+            "list-deferred",
+            &format!("query={query} rows={} owed=core", merged.len()),
         );
         return;
     } else if hold && providers.published_query == query && providers.published_providers {
@@ -1551,6 +1572,78 @@ mod tests {
         );
         assert_eq!(results.get().len(), 1);
         assert_eq!(results.get()[0].id, "application:counter-strike");
+    }
+
+    #[test]
+    fn an_application_that_becomes_the_head_reaches_the_screen_while_files_are_owed() {
+        use windui::signal::signal;
+        let oracle = application_row("application:oracle", "Oracle");
+        let orca = application_row("application:orca", "Orca");
+        let mut providers = ProviderResults::default();
+        providers.reset(3, Vec::new(), true);
+        providers.applications = vec![orca.clone()];
+        providers.applications_ready = true;
+        // The indexer still owes `orca`, and the screen holds the `or` list with
+        // Oracle on top and Orca already somewhere further down.
+        providers.published_query = String::from("or");
+        providers.published_providers = true;
+        providers.typing_active = true;
+        let mut shown = vec![oracle.clone(), orca.clone()];
+        shown.extend((0..10).map(|i| file_row(&format!("everything:or-{i}"))));
+        let results = signal(shown);
+        let version = results.version();
+        commit_provider_results(
+            &mut providers,
+            "orca",
+            &[],
+            signal(String::new()),
+            signal(0_usize),
+            signal(false),
+            results,
+            signal(false),
+            Publish::DeferWhileTyping,
+        );
+        assert_ne!(
+            results.version(),
+            version,
+            "Orca must reach the top of the screen before the indexer answers"
+        );
+        assert_eq!(results.get().len(), 1);
+        assert_eq!(results.get()[0].id, "application:orca");
+    }
+
+    #[test]
+    fn an_unchanged_application_head_still_waits_for_the_indexer() {
+        use windui::signal::signal;
+        let orca = application_row("application:orca", "Orca");
+        let mut providers = ProviderResults::default();
+        providers.reset(4, Vec::new(), true);
+        providers.applications = vec![orca.clone()];
+        providers.applications_ready = true;
+        providers.published_query = String::from("orca");
+        providers.published_providers = true;
+        providers.typing_active = true;
+        let mut shown = vec![orca.clone()];
+        shown.extend((0..11).map(|i| file_row(&format!("everything:orca-{i}"))));
+        let results = signal(shown);
+        let version = results.version();
+        commit_provider_results(
+            &mut providers,
+            "orca",
+            &[],
+            signal(String::new()),
+            signal(0_usize),
+            signal(false),
+            results,
+            signal(false),
+            Publish::DeferWhileTyping,
+        );
+        assert_eq!(
+            results.version(),
+            version,
+            "an unchanged head is not worth a second row-tree rebuild"
+        );
+        assert!(providers.pending_publish);
     }
 
     #[test]
