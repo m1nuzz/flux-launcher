@@ -42,8 +42,8 @@ $definitions = @(
     },
     [pscustomobject]@{
         Name = "Calculator"
-        PackageId = ""
-        Source = ""
+        PackageId = "9WZDNCRFHVN5"
+        Source = "msstore"
         PackagePattern = "Microsoft.WindowsCalculator"
     }
 )
