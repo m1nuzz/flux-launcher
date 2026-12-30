@@ -2414,9 +2414,16 @@ try {
                 $packagedAppLaunchProbe = $true
             }
         }
-        if ($packagedAppLaunchProbe -or
-            (!$PackagedAppLaunchSmoke -and
-                ($enterTraceLines | Where-Object { $_ -match "`tprocess-created$" }))) {
+        if ($PackagedAppLaunchSmoke) {
+            $sawCompletedAumidActivation =
+                @($enterTraceLines | Where-Object {
+                    $_ -match "`tlaunch-final-branch:application-activation-manager$"
+                }).Count -gt 0 -and
+                @($enterTraceLines | Where-Object { $_ -match "`tpackaged-app-activated:\d+$" }).Count -gt 0
+            if ($packagedAppLaunchProbe -and $sawCompletedAumidActivation) {
+                break
+            }
+        } elseif ($enterTraceLines | Where-Object { $_ -match "`tprocess-created$" }) {
             break
         }
         Start-Sleep -Milliseconds 100
