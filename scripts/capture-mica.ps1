@@ -704,8 +704,9 @@ foreach ($fixtureName in $wabFixtureNames) {
 }
 if ($PackagedAppLaunchSmoke -and ![string]::IsNullOrWhiteSpace($PackagedAppBareExecutablePath)) {
     $packagedAppShortcutName = $PackagedAppQuery.Replace("\", "_").Replace("/", "_")
+    $packagedAppBareShortcutPath = Join-Path $wabFixtureRoot "$packagedAppShortcutName.lnk"
     $packagedAppBareShortcut = $shortcutShell.CreateShortcut(
-        (Join-Path $wabFixtureRoot "$packagedAppShortcutName.lnk")
+        $packagedAppBareShortcutPath
     )
     $packagedAppBareShortcut.TargetPath = $PackagedAppBareExecutablePath
     $packagedAppBareShortcut.WorkingDirectory = Split-Path -Parent $PackagedAppBareExecutablePath
@@ -2391,12 +2392,18 @@ try {
                 throw "Packaged app probe did not record a result snapshot for query=$PackagedAppQuery. probe=$compactAppProbePath"
             }
             $packagedAppBareShortcutResultCount = $matchingAppRows.Count
-            if ($matchingAppRows.Count -ne 1 -or
-                $matchingAppRows[0] -notmatch "`ttarget=$([regex]::Escape($expectedPackagedAppTarget))$") {
-                $matchingTargets = @($matchingAppRows | ForEach-Object {
-                    if ($_ -match "`ttarget=(?<target>.+)$") { $Matches["target"] }
-                })
-                throw "Packaged app catalog did not collapse the same-title raw WindowsApps shortcut to one AUMID result. query=$PackagedAppQuery, matching_titles=$($matchingAppRows.Count), targets=$($matchingTargets -join ', '), expected=$expectedPackagedAppTarget, bare_exe=$PackagedAppBareExecutablePath"
+            $matchingTargets = @($matchingAppRows | ForEach-Object {
+                if ($_ -match "`ttarget=(?<target>.+)$") { $Matches["target"] }
+            })
+            $matchingAumidTargets = @($matchingTargets | Where-Object { $_ -ieq $expectedPackagedAppTarget })
+            $bareShortcutStillVisible = @($matchingTargets | Where-Object {
+                $_ -ieq $packagedAppBareShortcutPath
+            }).Count -gt 0
+            if ($matchingAppRows.Count -eq 0 -or
+                $matchingTargets[0] -ine $expectedPackagedAppTarget -or
+                $matchingAumidTargets.Count -ne 1 -or
+                $bareShortcutStillVisible) {
+                throw "Packaged app catalog did not prioritize its AUMID and suppress the injected raw WindowsApps shortcut. query=$PackagedAppQuery, matching_titles=$($matchingAppRows.Count), targets=$($matchingTargets -join ', '), expected_first=$expectedPackagedAppTarget, bare_shortcut=$packagedAppBareShortcutPath, bare_exe=$PackagedAppBareExecutablePath"
             }
         }
         $packagedAppProcessIdsBefore = @(

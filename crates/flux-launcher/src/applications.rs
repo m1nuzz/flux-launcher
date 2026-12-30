@@ -6,7 +6,7 @@ use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use flux_core::{matches_search_text, rank_results, ResultKind, ResultSource, SearchResult};
+use flux_core::{matches_search_text, ResultKind, ResultSource, SearchResult};
 use windui::prelude::Sender;
 
 const MAX_APPLICATION_RESULTS: usize = 16;
@@ -133,7 +133,7 @@ impl ApplicationCatalog {
             .filter(|result| application_matches_query(result, &normalized))
             .cloned()
             .collect::<Vec<_>>();
-        rank_results(query, &mut results);
+        results.sort_by_key(|result| (result.relevance(query), source_rank(result)));
         results.truncate(MAX_APPLICATION_RESULTS);
         trace_application_probe(query, &results);
         crate::launch::trace_query_profile(
@@ -371,18 +371,21 @@ fn merge_catalog_candidates(results: Vec<SearchResult>) -> Vec<SearchResult> {
 }
 
 fn source_rank(result: &SearchResult) -> u8 {
-    if packaged_app_user_model_id_from_target(result.target.as_deref().unwrap_or_default())
-        .is_some()
-    {
-        0
-    } else if windows_apps_package_family_for_target(result.target.as_deref().unwrap_or_default())
-        .is_some()
-    {
-        3
+    let target = result.target.as_deref().unwrap_or_default();
+    if let Some(user_model_id) = packaged_app_user_model_id_from_target(target) {
+        // 包 AUMID 是稳定启动标识。部分 shell 项的 AppsFolder 解析名不含 `!`；
+        // 仍让这些可激活项优先于普通快捷方式，并在同名项竞争时优先选择包 AUMID。
+        if user_model_id.contains('!') {
+            0
+        } else {
+            1
+        }
+    } else if windows_apps_package_family_for_target(target).is_some() {
+        4
     } else if result.subtitle.to_ascii_lowercase().contains("start menu") {
-        1
-    } else {
         2
+    } else {
+        3
     }
 }
 
@@ -1042,6 +1045,42 @@ mod tests {
             .target
             .as_deref()
             .is_some_and(|target| target.starts_with("shell:AppsFolder\\")));
+    }
+
+    #[test]
+    fn packaged_aumid_ranks_before_same_title_start_menu_and_legacy_shell_entries() {
+        let shortcut = SearchResult {
+            id: String::from(r"application:target:c:\programdata\calculator.exe"),
+            title: String::from("Calculator"),
+            subtitle: String::from("Application - Start Menu"),
+            kind: ResultKind::Application,
+            source: ResultSource::ApplicationCatalog,
+            target: Some(String::from(
+                r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Calculator.lnk",
+            )),
+        };
+        let legacy_shell_entry = SearchResult {
+            id: String::from(r"application:target:shell:appsfolder\{1ac14e77}\win32calc.exe"),
+            title: String::from("Calculator"),
+            subtitle: String::from("Application - Start Menu"),
+            kind: ResultKind::Application,
+            source: ResultSource::ApplicationCatalog,
+            target: Some(String::from(
+                r"shell:AppsFolder\{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\win32calc.exe",
+            )),
+        };
+        let packaged_app = packaged_application_result(
+            "Calculator",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+        )
+        .unwrap();
+        let catalog = ApplicationCatalog {
+            entries: vec![shortcut, legacy_shell_entry, packaged_app.clone()],
+        };
+
+        let results = catalog.search("Calculator");
+
+        assert_eq!(results[0].target, packaged_app.target);
     }
 
     #[test]
