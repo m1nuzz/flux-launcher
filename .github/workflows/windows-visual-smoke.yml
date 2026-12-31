@@ -369,10 +369,6 @@ jobs:
             $captureParams.ResourceProfileCycles = [int]"$env:FLUX_SMOKE_RESOURCE_PROFILE_CYCLES"
           }
 
-          if ("${{ inputs.monitor_preference_smoke }}" -eq "true") {
-            $captureParams.MonitorPreferenceSmoke = $true
-          }
-
           $captureParams.IdlePerformanceSmoke = $true
           $captureParams.FocusToggleSmoke = $true
           $captureParams.DeactivationClickSmoke = $true
