@@ -59,9 +59,10 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
                 .map_err(|error| format!("Could not resolve launcher path: {error}"))?;
             let command = format!("\"{}\" --startup", executable.display());
             let value = wide_string(&command);
+            let value_name = wide_string(STARTUP_VALUE_NAME);
             RegSetValueExW(
                 key,
-                windows::core::PCWSTR::from_raw(wide_string(STARTUP_VALUE_NAME).as_ptr()),
+                windows::core::PCWSTR::from_raw(value_name.as_ptr()),
                 None,
                 REG_SZ,
                 Some(std::slice::from_raw_parts(
@@ -70,10 +71,8 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
                 )),
             )
         } else {
-            RegDeleteValueW(
-                key,
-                windows::core::PCWSTR::from_raw(wide_string(STARTUP_VALUE_NAME).as_ptr()),
-            )
+            let value_name = wide_string(STARTUP_VALUE_NAME);
+            RegDeleteValueW(key, windows::core::PCWSTR::from_raw(value_name.as_ptr()))
         };
 
         let _ = RegCloseKey(key);
