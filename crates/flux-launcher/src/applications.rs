@@ -192,7 +192,11 @@ fn application_matches_query(result: &SearchResult, normalized_query: &str) -> b
     if matches_search_text(&result.title, normalized_query) {
         return true;
     }
-    let Some(identity) = result.id.strip_prefix("application:target:") else {
+    let Some(identity) = result
+        .id
+        .strip_prefix("application:target:")
+        .or_else(|| result.id.strip_prefix("application:identity:"))
+    else {
         return false;
     };
     let executable = identity
@@ -211,19 +215,54 @@ fn application_matches_query(result: &SearchResult, normalized_query: &str) -> b
 /// source path in `target` for launch behavior, but uses this resolved identity
 /// to merge App Paths, Start Menu, Desktop, and Everything application hits.
 pub(crate) fn canonical_application_key(result: &SearchResult) -> Option<String> {
+    canonical_application_keys(result).into_iter().next()
+}
+
+pub(crate) fn canonical_application_keys(result: &SearchResult) -> Vec<String> {
     if !is_mergeable_application_result(result) {
-        return None;
+        return Vec::new();
+    }
+    let mut keys = Vec::new();
+    if let Some(identity) = result
+        .id
+        .strip_prefix("application:identity:")
+        .filter(|identity| !identity.is_empty())
+    {
+        push_unique_identity(&mut keys, identity.to_owned());
     }
     if let Some(target) = result.target.as_deref() {
-        if let Some(identity) = canonical_target_key_cached(target) {
-            return Some(identity);
+        if let Some(user_model_id) = packaged_app_user_model_id_from_target(target) {
+            let arguments = result
+                .id
+                .strip_prefix("application:identity:")
+                .and_then(|identity| {
+                    identity
+                        .split_once("|args:")
+                        .map(|(_, arguments)| arguments)
+                });
+            if let Some(identity) = canonical_apps_folder_identity(user_model_id, arguments) {
+                push_unique_identity(&mut keys, identity);
+            }
+        } else if let Some(identity) = canonical_target_key_cached(target) {
+            push_unique_identity(&mut keys, identity);
         }
     }
-    result
-        .id
-        .strip_prefix("application:target:")
-        .filter(|identity| !identity.is_empty())
-        .map(str::to_owned)
+    if keys.is_empty() {
+        if let Some(identity) = result
+            .id
+            .strip_prefix("application:target:")
+            .filter(|identity| !identity.is_empty())
+        {
+            push_unique_identity(&mut keys, identity.to_owned());
+        }
+    }
+    keys
+}
+
+fn push_unique_identity(keys: &mut Vec<String>, identity: String) {
+    if !identity.is_empty() && !keys.contains(&identity) {
+        keys.push(identity);
+    }
 }
 
 fn is_mergeable_application_result(result: &SearchResult) -> bool {
@@ -276,10 +315,22 @@ pub(crate) fn canonical_target_key(target: &str) -> Option<String> {
     if target.is_empty() {
         return None;
     }
+    if let Some(identity) = canonical_apps_folder_uri_identity(target) {
+        return Some(identity);
+    }
+    if is_internet_shortcut_path(target) {
+        if let Some(url) = resolve_internet_shortcut_target(target) {
+            return canonical_target_key(&url);
+        }
+    }
     if is_shortcut_path(target) {
         if let Some((resolved, arguments)) = resolve_shell_link_target(target) {
-            let resolved = expand_percent_variables(&resolved).unwrap_or(resolved);
-            let key = normalize_windows_path(&resolved);
+            let mut resolved = expand_percent_variables(&resolved).unwrap_or(resolved);
+            if is_internet_shortcut_path(&resolved) {
+                resolved = resolve_internet_shortcut_target(&resolved).unwrap_or(resolved);
+            }
+            let key = canonical_apps_folder_uri_identity(&resolved)
+                .unwrap_or_else(|| normalize_windows_path(&resolved));
             let arguments = normalize(&arguments);
             return Some(if arguments.is_empty() {
                 if is_chrome_proxy_target(&resolved) {
@@ -354,17 +405,23 @@ fn merge_catalog_candidates(results: Vec<SearchResult>) -> Vec<SearchResult> {
     let mut positions = HashMap::<String, usize>::new();
     let mut merged = Vec::with_capacity(results.len());
     for result in results {
-        let Some(identity) = canonical_application_key(&result) else {
+        let identities = canonical_application_keys(&result);
+        let Some(existing_index) = identities
+            .iter()
+            .find_map(|identity| positions.get(identity).copied())
+        else {
             merged.push(result);
-            continue;
-        };
-        let Some(existing_index) = positions.get(&identity).copied() else {
-            positions.insert(identity, merged.len());
-            merged.push(result);
+            let index = merged.len() - 1;
+            for identity in identities {
+                positions.insert(identity, index);
+            }
             continue;
         };
         if source_rank(&result) < source_rank(&merged[existing_index]) {
             merged[existing_index] = result;
+        }
+        for identity in identities {
+            positions.entry(identity).or_insert(existing_index);
         }
     }
     merged
@@ -447,6 +504,11 @@ fn packaged_app_user_model_id_from_target(target: &str) -> Option<&str> {
         .then_some(user_model_id)
 }
 
+fn canonical_apps_folder_uri_identity(target: &str) -> Option<String> {
+    let user_model_id = packaged_app_user_model_id_from_target(target)?;
+    has_uri_scheme(user_model_id).then(|| normalize_windows_path(user_model_id))
+}
+
 pub(crate) fn windows_apps_package_family_for_target(target: &str) -> Option<String> {
     let canonical_target = canonical_target_key_cached(target)?;
     windows_apps_package_family_from_path(&canonical_target)
@@ -513,6 +575,53 @@ fn is_shortcut_path(value: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
 }
 
+fn is_internet_shortcut_path(value: &str) -> bool {
+    Path::new(value)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("url"))
+}
+
+fn resolve_internet_shortcut_target(path: &str) -> Option<String> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    parse_internet_shortcut_url(&contents).map(str::to_owned)
+}
+
+fn parse_internet_shortcut_url(contents: &str) -> Option<&str> {
+    let mut in_internet_shortcut = false;
+    for line in contents.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.starts_with('[') && line.ends_with(']') {
+            in_internet_shortcut = line.eq_ignore_ascii_case("[InternetShortcut]");
+            continue;
+        }
+        if !in_internet_shortcut {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("URL") {
+            let value = value.trim().trim_matches('"');
+            return (!value.is_empty()).then_some(value);
+        }
+    }
+    None
+}
+
+fn has_uri_scheme(value: &str) -> bool {
+    let Some((scheme, _)) = value.split_once(':') else {
+        return false;
+    };
+    let mut characters = scheme.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && characters.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+        })
+}
+
 fn normalize_windows_path(value: &str) -> String {
     let trimmed = value.trim().trim_matches('"');
     let normalized = trimmed.replace('/', "\\");
@@ -528,11 +637,16 @@ fn normalize_windows_path(value: &str) -> String {
 fn resolve_shell_link_target(path: &str) -> Option<(String, String)> {
     use windows::core::{Interface, GUID, PCWSTR};
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED, STGM_READ,
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_AppUserModel_ID, PKEY_Link_TargetParsingPath,
     };
-    use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{
+        IShellLinkW, SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING, SLGP_RAWPATH,
+    };
 
     const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x0002_1401_0000_0000_c000_0000_0000_0046);
     let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
@@ -545,12 +659,11 @@ fn resolve_shell_link_target(path: &str) -> Option<(String, String)> {
             .chain(std::iter::once(0))
             .collect::<Vec<_>>();
         persist.Load(PCWSTR(wide_path.as_ptr()), STGM_READ).ok()?;
-        link.Resolve(HWND::default(), 0x0001).ok()?;
+        let _ = link.Resolve(HWND::default(), 0x0001);
         let mut target = [0_u16; 32_768];
-        link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
-            .ok()?;
+        let _ = link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32);
         let mut arguments = [0_u16; 32_768];
-        link.GetArguments(&mut arguments).ok()?;
+        let _ = link.GetArguments(&mut arguments);
         let target_end = target
             .iter()
             .position(|value| *value == 0)
@@ -559,7 +672,21 @@ fn resolve_shell_link_target(path: &str) -> Option<(String, String)> {
             .iter()
             .position(|value| *value == 0)
             .unwrap_or(arguments.len());
-        let resolved = String::from_utf16_lossy(&target[..target_end]);
+        let mut resolved = String::from_utf16_lossy(&target[..target_end]);
+        if resolved.trim().is_empty() {
+            let parsing_name = link.GetIDList().ok().and_then(|item_id_list| {
+                let parsing_name = SHGetNameFromIDList(item_id_list, SIGDN_DESKTOPABSOLUTEPARSING)
+                    .ok()
+                    .and_then(copy_shell_string);
+                CoTaskMemFree(Some(item_id_list.cast_const().cast()));
+                parsing_name
+            });
+            let parsing_name = parsing_name
+                .or_else(|| property_store_string(&link, &PKEY_Link_TargetParsingPath))
+                .or_else(|| property_store_string(&link, &PKEY_AppUserModel_ID))
+                .filter(|name| !name.trim().is_empty())?;
+            resolved = apps_folder_identity_target(&parsing_name)?;
+        }
         let mut arguments = String::from_utf16_lossy(&arguments[..arguments_end]);
         if arguments.trim().is_empty() {
             arguments = property_store_arguments(&link).unwrap_or_default();
@@ -576,15 +703,24 @@ fn resolve_shell_link_target(path: &str) -> Option<(String, String)> {
 unsafe fn property_store_arguments(
     link: &windows::Win32::UI::Shell::IShellLinkW,
 ) -> Option<String> {
-    use windows::core::Interface;
     use windows::Win32::Storage::EnhancedStorage::PKEY_Link_Arguments;
+    unsafe { property_store_string(link, &PKEY_Link_Arguments) }
+}
+
+#[cfg(windows)]
+unsafe fn property_store_string(
+    link: &windows::Win32::UI::Shell::IShellLinkW,
+    key: &windows::Win32::Foundation::PROPERTYKEY,
+) -> Option<String> {
+    use windows::core::Interface;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Variant::VT_LPWSTR;
     use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
     let store: IPropertyStore = link.cast().ok()?;
-    let value: PROPVARIANT = store.GetValue(&PKEY_Link_Arguments).ok()?;
-    (|| {
+    let mut value: PROPVARIANT = unsafe { store.GetValue(key).ok()? };
+    let result = (|| {
         let header = unsafe { &value.Anonymous.Anonymous };
         if header.vt != VT_LPWSTR {
             return None;
@@ -594,7 +730,9 @@ unsafe fn property_store_arguments(
             return None;
         }
         unsafe { pointer.to_string().ok() }
-    })()
+    })();
+    let _ = unsafe { PropVariantClear(&mut value) };
+    result
 }
 
 #[cfg(not(windows))]
@@ -732,14 +870,27 @@ fn application_result(path: PathBuf, source: &str) -> Option<SearchResult> {
     })
 }
 
+#[cfg(test)]
 fn packaged_application_result(title: &str, user_model_id: &str) -> Option<SearchResult> {
+    packaged_application_result_with_identity(title, user_model_id, None, None)
+}
+
+fn packaged_application_result_with_identity(
+    title: &str,
+    user_model_id: &str,
+    canonical_target: Option<&str>,
+    arguments: Option<&str>,
+) -> Option<SearchResult> {
     let title = title.trim();
     let user_model_id = user_model_id.trim();
     if title.is_empty() || !is_apps_folder_user_model_id(user_model_id) {
         return None;
     }
     let target = format!("shell:AppsFolder\\{user_model_id}");
-    let id = canonical_application_id(&target)
+    let id = canonical_target
+        .and_then(|identity| canonical_apps_folder_identity(identity, arguments))
+        .map(|identity| format!("application:identity:{identity}"))
+        .or_else(|| canonical_application_id(&target))
         .unwrap_or_else(|| format!("application:app-model-id:{}", normalize(user_model_id)));
     Some(SearchResult {
         id,
@@ -751,14 +902,60 @@ fn packaged_application_result(title: &str, user_model_id: &str) -> Option<Searc
     })
 }
 
+fn canonical_apps_folder_identity(identity: &str, arguments: Option<&str>) -> Option<String> {
+    let identity = identity.trim();
+    let target = if has_uri_scheme(identity) {
+        identity.to_owned()
+    } else {
+        apps_folder_identity_target(identity)?
+    };
+    let identity = canonical_target_key_cached(&target)?;
+    let arguments = arguments
+        .map(str::trim)
+        .filter(|arguments| !arguments.is_empty());
+    Some(match arguments {
+        Some(arguments) => format!("{identity}|args:{}", normalize(arguments)),
+        None => identity,
+    })
+}
+
+fn apps_folder_identity_target(identity: &str) -> Option<String> {
+    let identity = identity.trim();
+    if identity.is_empty() {
+        return None;
+    }
+    if is_absolute_windows_path(identity)
+        || identity
+            .get(.."shell:AppsFolder\\".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("shell:AppsFolder\\"))
+    {
+        return Some(identity.to_owned());
+    }
+    Some(format!("shell:AppsFolder\\{identity}"))
+}
+
 fn is_apps_folder_user_model_id(user_model_id: &str) -> bool {
-    !user_model_id.is_empty() && !user_model_id.contains(['\\', '/'])
+    let value = user_model_id.trim();
+    !value.is_empty() && !is_absolute_windows_path(value)
+}
+
+fn is_absolute_windows_path(value: &str) -> bool {
+    if value.starts_with(['\\', '/']) {
+        return true;
+    }
+    let bytes = value.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
 }
 
 #[cfg(windows)]
 fn collect_packaged_apps(candidates: &mut Vec<SearchResult>) {
     use windows::core::{w, Interface};
-    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_AppUserModel_ID, PKEY_Link_Arguments, PKEY_Link_TargetParsingPath,
+    };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED,
     };
@@ -804,7 +1001,20 @@ fn collect_packaged_apps(candidates: &mut Vec<SearchResult>) {
             let Some(user_model_id) = copy_shell_string(user_model_id) else {
                 continue;
             };
-            if let Some(result) = packaged_application_result(&title, &user_model_id) {
+            let canonical_target = item
+                .GetString(&PKEY_Link_TargetParsingPath)
+                .ok()
+                .and_then(copy_shell_string);
+            let arguments = item
+                .GetString(&PKEY_Link_Arguments)
+                .ok()
+                .and_then(copy_shell_string);
+            if let Some(result) = packaged_application_result_with_identity(
+                &title,
+                &user_model_id,
+                canonical_target.as_deref(),
+                arguments.as_deref(),
+            ) {
                 results.push(result);
             }
         }
@@ -962,10 +1172,12 @@ mod tests {
     use super::{
         application_catalog_refresh_due, application_catalog_should_refresh,
         application_matches_query, canonical_application_id, canonical_application_key,
-        canonical_target_key, canonical_target_key_cached, expand_percent_variables,
-        extract_executable_target, is_executable_target, merge_catalog_candidates,
-        packaged_application_result, suppress_shadowed_windows_apps_executables,
-        windows_apps_package_family_for_target, ApplicationCatalog,
+        canonical_apps_folder_identity, canonical_target_key, canonical_target_key_cached,
+        expand_percent_variables, extract_executable_target, is_executable_target,
+        merge_catalog_candidates, packaged_application_result,
+        packaged_application_result_with_identity, parse_internet_shortcut_url,
+        suppress_shadowed_windows_apps_executables, windows_apps_package_family_for_target,
+        ApplicationCatalog,
     };
     use flux_core::{ResultKind, ResultSource, SearchResult};
 
@@ -1015,12 +1227,148 @@ mod tests {
     }
 
     #[test]
+    fn apps_folder_result_accepts_relative_shell_parsing_name_without_exclamation_mark() {
+        let result = packaged_application_result(
+            "Notepad++",
+            r"{6D809377-6AF0-444B-8957-A3773F02200E}\Notepad++\notepad++.exe",
+        )
+        .unwrap();
+
+        assert_eq!(
+            result.target.as_deref(),
+            Some(
+                r"shell:AppsFolder\{6D809377-6AF0-444B-8957-A3773F02200E}\Notepad++\notepad++.exe"
+            )
+        );
+    }
+
+    #[test]
+    fn apps_folder_result_uses_resolved_file_path_as_merge_identity() {
+        let app = packaged_application_result_with_identity(
+            "Notepad++",
+            r"{6D809377-6AF0-444B-8957-A3773F02200E}\Notepad++\notepad++.exe",
+            Some(r"C:\Program Files\Notepad++\notepad++.exe"),
+            None,
+        )
+        .unwrap();
+        let shortcut = SearchResult {
+            id: canonical_application_id(r"C:\Program Files\Notepad++\notepad++.exe").unwrap(),
+            title: String::from("Notepad++"),
+            subtitle: String::from("Application • Start Menu"),
+            kind: ResultKind::Application,
+            source: ResultSource::ApplicationCatalog,
+            target: Some(String::from(r"C:\Program Files\Notepad++\notepad++.exe")),
+        };
+        let other_install = SearchResult {
+            id: canonical_application_id(r"D:\Program Files (x86)\Notepad++\notepad++.exe")
+                .unwrap(),
+            title: String::from("Notepad++"),
+            subtitle: String::from("Application • Start Menu"),
+            kind: ResultKind::Application,
+            source: ResultSource::ApplicationCatalog,
+            target: Some(String::from(
+                r"D:\Program Files (x86)\Notepad++\notepad++.exe",
+            )),
+        };
+
+        let merged = merge_catalog_candidates(vec![shortcut, other_install, app]);
+
+        assert_eq!(merged.len(), 2);
+        assert!(merged[0]
+            .target
+            .as_deref()
+            .is_some_and(|target| target.starts_with("shell:AppsFolder\\")));
+        assert_eq!(
+            merged[1].target.as_deref(),
+            Some(r"D:\Program Files (x86)\Notepad++\notepad++.exe")
+        );
+    }
+
+    #[test]
+    fn apps_folder_merge_identity_preserves_launch_arguments() {
+        let target = r"C:\Program Files\Git\git-bash.exe";
+        let default_identity = canonical_apps_folder_identity(target, None).unwrap();
+        let argument_identity =
+            canonical_apps_folder_identity(target, Some("--cd-to-home")).unwrap();
+
+        assert_ne!(default_identity, argument_identity);
+        assert_eq!(
+            argument_identity,
+            format!("{default_identity}|args:--cd-to-home")
+        );
+    }
+
+    #[test]
+    fn shell_item_parsing_name_uses_apps_folder_merge_identity() {
+        let user_model_id = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+        let identity = canonical_apps_folder_identity(user_model_id, None).unwrap();
+        let apps_folder_identity =
+            canonical_target_key(r"shell:AppsFolder\::{645FF040-5081-101B-9F08-00AA002F954E}")
+                .unwrap();
+
+        assert_eq!(identity, apps_folder_identity);
+    }
+
+    #[test]
+    fn internet_shortcut_urls_share_identity_with_apps_folder_urls() {
+        let url = parse_internet_shortcut_url(
+            "[InternetShortcut]\nIconIndex=0\nURL=https://gitforwindows.org/faq\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            canonical_apps_folder_identity(url, None),
+            canonical_target_key(url)
+        );
+        assert_eq!(
+            parse_internet_shortcut_url("[Other]\nURL=https://example.com\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn shell_namespace_shortcut_merges_with_apps_folder_entry() {
+        let user_model_id = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+        let app = packaged_application_result_with_identity(
+            "Recycle Bin",
+            user_model_id,
+            Some(user_model_id),
+            None,
+        )
+        .unwrap();
+        let shortcut = SearchResult {
+            id: canonical_application_id(
+                r"shell:AppsFolder\::{645FF040-5081-101B-9F08-00AA002F954E}",
+            )
+            .unwrap(),
+            title: String::from("Recycle Bin"),
+            subtitle: String::from("Application • Start Menu"),
+            kind: ResultKind::Application,
+            source: ResultSource::ApplicationCatalog,
+            target: Some(String::from(
+                r"shell:AppsFolder\::{645FF040-5081-101B-9F08-00AA002F954E}",
+            )),
+        };
+
+        let merged = merge_catalog_candidates(vec![shortcut, app]);
+
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0]
+            .target
+            .as_deref()
+            .is_some_and(|target| target.starts_with("shell:AppsFolder\\")));
+    }
+
+    #[test]
     fn apps_folder_result_rejects_executable_path_returned_as_app_id() {
         assert!(packaged_application_result(
             "Everything",
             r"D:\Program Files\Everything\Everything.exe"
         )
         .is_none());
+        assert!(
+            packaged_application_result("Everything", r"\\server\share\Everything.exe").is_none()
+        );
     }
 
     #[test]

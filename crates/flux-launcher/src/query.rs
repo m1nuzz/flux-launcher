@@ -5,8 +5,8 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use crate::applications::{
-    canonical_application_id, canonical_application_key, resolve_bare_executable_path,
-    suppress_shadowed_windows_apps_executables,
+    canonical_application_id, canonical_application_key, canonical_application_keys,
+    resolve_bare_executable_path, suppress_shadowed_windows_apps_executables,
 };
 use crate::plugins::PluginAction;
 use flux_core::{
@@ -190,13 +190,16 @@ pub(crate) fn merge_application_duplicates(results: Vec<SearchResult>) -> Vec<Se
     let mut merged = Vec::with_capacity(results.len());
 
     for result in results {
-        let Some(identity) = canonical_application_key(&result) else {
+        let identities = canonical_application_keys(&result);
+        let Some(existing_index) = identities
+            .iter()
+            .find_map(|identity| positions.get(identity).copied())
+        else {
             merged.push(result);
-            continue;
-        };
-        let Some(existing_index) = positions.get(&identity).copied() else {
-            positions.insert(identity, merged.len());
-            merged.push(result);
+            let index = merged.len() - 1;
+            for identity in identities {
+                positions.insert(identity, index);
+            }
             continue;
         };
 
@@ -212,6 +215,9 @@ pub(crate) fn merge_application_duplicates(results: Vec<SearchResult>) -> Vec<Se
             }
         } else if result_is_exact_console && !existing_is_exact_console {
             merged[existing_index].id = result.id;
+        }
+        for identity in identities {
+            positions.entry(identity).or_insert(existing_index);
         }
     }
     merged
