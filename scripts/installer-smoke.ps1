@@ -11,6 +11,7 @@ param(
 $ErrorActionPreference = "Stop"
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $runValueName = "Flux Launcher CN"
+$uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{03BBAE09-3528-4CD6-A941-5553ABD33A6C}_is1"
 
 Add-Type @"
 using System;
@@ -28,6 +29,18 @@ function Get-StartupCommand {
     return (Get-ItemProperty -Path $runKey -Name $runValueName -ErrorAction SilentlyContinue).$runValueName
 }
 
+function Get-UninstallDisplayVersion {
+    $uninstallEntry = Get-ItemProperty -Path $uninstallKey -ErrorAction SilentlyContinue
+    if ($null -eq $uninstallEntry) {
+        throw "Uninstall registry entry was not found at $uninstallKey"
+    }
+    $displayVersion = [string]$uninstallEntry.DisplayVersion
+    if ([string]::IsNullOrWhiteSpace($displayVersion)) {
+        throw "Uninstall registry entry does not contain DisplayVersion: $uninstallKey"
+    }
+    return $displayVersion
+}
+
 function Assert-NoStartupEntry {
     $startupCommand = Get-StartupCommand
     if ($null -ne $startupCommand -and $startupCommand -ne "") {
@@ -41,7 +54,8 @@ function Invoke-SilentInstall {
         [string]$InstallRoot,
         [Parameter(Mandatory = $true)]
         [string]$LogPath,
-        [string[]]$AdditionalArguments = @()
+        [string[]]$AdditionalArguments = @(),
+        [switch]$ExpectRejection
     )
 
     New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
@@ -60,6 +74,13 @@ function Invoke-SilentInstall {
         -PassThru
     $exitCode = [int]$process.ExitCode
     Write-Host "Installer exit code for $InstallRoot`: $exitCode"
+    if ($ExpectRejection) {
+        if ($exitCode -eq 0) {
+            throw "Installer unexpectedly accepted a same-version reinstall into $InstallRoot"
+        }
+        Write-Host "Same-version reinstall was rejected for $InstallRoot with exit code $exitCode."
+        return
+    }
     if ($exitCode -ne 0) {
         if (Test-Path $LogPath) {
             Get-Content $LogPath
@@ -340,6 +361,7 @@ $disabledInstallRoot = Join-Path $workRoot "installed-disabled"
 $desktopInstallRoot = Join-Path $workRoot "installed-desktop"
 $userDataRoot = Join-Path $env:APPDATA "FluxLauncher"
 $defaultLogPath = Join-Path $workRoot "installer-default.log"
+$rejectedReinstallLogPath = Join-Path $workRoot "installer-same-version-reinstall.log"
 $disabledLogPath = Join-Path $workRoot "installer-disabled.log"
 $desktopLogPath = Join-Path $workRoot "installer-desktop.log"
 $originalStartupCommand = Get-StartupCommand
@@ -370,6 +392,29 @@ try {
     if ($defaultStartupCommand -notmatch "--startup") {
         throw "Default startup registry value does not use hidden startup mode: $defaultStartupCommand"
     }
+
+    # 同版本重复安装必须被静默拒绝，且不能改写已安装的可执行文件、卸载版本或启动项。
+    $displayVersionBeforeReinstall = Get-UninstallDisplayVersion
+    $installedHashBeforeReinstall = (Get-FileHash -Algorithm SHA256 -LiteralPath $defaultInstalledExe).Hash
+    Invoke-SilentInstall `
+        -InstallRoot $defaultInstallRoot `
+        -LogPath $rejectedReinstallLogPath `
+        -ExpectRejection
+    $installedHashAfterReinstall = (Get-FileHash -Algorithm SHA256 -LiteralPath $defaultInstalledExe).Hash
+    if ($installedHashAfterReinstall -ne $installedHashBeforeReinstall) {
+        throw "Installed executable hash changed after rejected same-version reinstall: expected $installedHashBeforeReinstall, got $installedHashAfterReinstall"
+    }
+    Assert-InstalledHash -InstalledExe $defaultInstalledExe
+    $displayVersionAfterReinstall = Get-UninstallDisplayVersion
+    if ($displayVersionAfterReinstall -ne $displayVersionBeforeReinstall) {
+        throw "Uninstall DisplayVersion changed after rejected same-version reinstall: expected $displayVersionBeforeReinstall, got $displayVersionAfterReinstall"
+    }
+    $startupCommandAfterReinstall = Get-StartupCommand
+    if ($startupCommandAfterReinstall -ne $defaultStartupCommand) {
+        throw "Startup registry value changed after rejected same-version reinstall: expected $defaultStartupCommand, got $startupCommandAfterReinstall"
+    }
+    Write-Host "Same-version reinstall rejection smoke passed: non-zero exit code, unchanged executable hash, DisplayVersion, and startup value."
+
     Assert-StartupLaunchIsHidden -InstalledExe $defaultInstalledExe
     # Keep a real installed Flux process alive while invoking the uninstaller.
     # The [UninstallRun] --shutdown entry must stop this process before the
@@ -435,7 +480,7 @@ try {
         -UserDataRoot $userDataRoot
     Wait-PathGone -Path $desktopShortcutPath -Description "Desktop shortcut"
 
-    Write-Host "Installer smoke passed: default startup enabled, startup opt-out, hidden --startup mode, hash validation, embedded exe icon for manually created shortcuts, optional desktop shortcut creation and removal, live-process shutdown before uninstall deletion, full install-root cleanup, Start Menu cleanup, user-data cleanup, and uninstall cleanup."
+    Write-Host "Installer smoke passed: default startup enabled, same-version reinstall rejection preserving installed executable, uninstall DisplayVersion, and startup entry, startup opt-out, hidden --startup mode, hash validation, embedded exe icon for manually created shortcuts, optional desktop shortcut creation and removal, live-process shutdown before uninstall deletion, full install-root cleanup, Start Menu cleanup, user-data cleanup, and uninstall cleanup."
 }
 finally {
     if ($desktopShortcutExistsBefore -and (Test-Path $desktopShortcutBackup)) {
